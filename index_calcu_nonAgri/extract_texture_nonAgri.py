@@ -19,6 +19,8 @@ sys.path.append(str(Path(__file__).resolve().parents[1]))
 from project_config import CONFIG
 warnings.filterwarnings("ignore")
 
+CONFIG.ensure_runtime_dirs()
+
 PROCESS_DIR = str(CONFIG.date_process_dir)
 OUT_DIR = str(CONFIG.date_out_non_agri_dir)
 SHP_PATH = str(CONFIG.parcel_shp)
@@ -89,11 +91,22 @@ def extract_monthly_textures():
     print("=" * 65)
     print(f"启动高阶空间纹理提取引擎 (全域防撞版 | 进程数: {MAX_WORKERS})")
     print("=" * 65)
+    print(f"地块矢量 shp: {SHP_PATH}")
+    print(f"镶嵌 tif 读取目录: {PROCESS_DIR}")
+    print(f"纹理 CSV 输出目录: {OUT_DIR}")
+
+    errors = CONFIG.validate_for_texture()
+    if errors:
+        print(CONFIG.format_errors("启动失败：必要输入路径不完整。", errors))
+        return
 
     gdf = gpd.read_file(SHP_PATH)
     mosaic_tifs = sorted(glob.glob(os.path.join(PROCESS_DIR, 'Optical_Mosaic_out_*.tif')))
 
-    if not mosaic_tifs: return
+    if not mosaic_tifs:
+        print(f"未发现光学镶嵌 tif：{os.path.join(PROCESS_DIR, 'Optical_Mosaic_out_*.tif')}")
+        print("请先运行 fenqutongji_nonAgri.py 生成 Optical_Mosaic_out_月份.tif。")
+        return
 
     for tif_path in mosaic_tifs:
         month_str = os.path.basename(tif_path).replace('Optical_Mosaic_', '').replace('.tif', '')

@@ -30,14 +30,13 @@ logging.basicConfig(level=logging.INFO, format='%(message)s')
 
 warnings.filterwarnings("ignore")
 
+CONFIG.ensure_runtime_dirs()
+
 PROCESS_DIR = str(CONFIG.date_process_dir)
 OUT_DIR = str(CONFIG.date_out_non_agri_dir)
 SHP_PATH = str(CONFIG.parcel_shp)
 RAW_DIR = str(CONFIG.date_raw_dir)
 
-
-os.makedirs(PROCESS_DIR, exist_ok=True)
-os.makedirs(OUT_DIR, exist_ok=True)
 
 CHUNK_SIZE = CONFIG.get("processing", "chunk_size")
 MAX_WORKERS = CONFIG.get("processing", "max_workers")
@@ -264,6 +263,14 @@ def main_pipeline():
     logging.info("=" * 65)
     logging.info(f"启动流 B: 高分一号特征提取 (极值重构版) | 进程数: {MAX_WORKERS}")
     logging.info("=" * 65)
+    logging.info(f"GF-1 原始影像读取目录: {RAW_DIR}")
+    logging.info(f"中间镶嵌结果输出目录: {PROCESS_DIR}")
+    logging.info(f"特征 CSV 输出目录: {OUT_DIR}")
+
+    errors = CONFIG.validate_for_optical()
+    if errors:
+        logging.error(CONFIG.format_errors("启动失败：必要输入路径不完整。", errors))
+        return
 
     month_folders = sorted([f for f in os.listdir(RAW_DIR) if os.path.isdir(os.path.join(RAW_DIR, f))])
     for month_folder in month_folders:
@@ -311,13 +318,9 @@ def main_pipeline():
             memory_safe_mosaic(month_tif_list, mosaic_tif_path, chunk_size=MOSAIC_CHUNK_SIZE)
             logging.info("      [√] 巨幅镶嵌完成！")
 
-            for tif in month_tif_list:
-                if os.path.exists(tif): os.remove(tif)
-
-            try:
-                os.rmdir(month_temp_dir)
-            except OSError:
-                pass
+            # 注意：按本项目安全要求，脚本不批量删除文件或目录。
+            # 本月单景指数临时 tif 会保留在 month_temp_dir，确认结果无误后如需清理请手动删除。
+            logging.info(f"      [提示] 临时单景指数 tif 已保留: {month_temp_dir}")
 
         logging.info(f"  [3/3] 正在全速提取 7 大光学指数的极值局部特征矩阵...")
         extract_optical_features(SHP_PATH, mosaic_tif_path, out_csv_path)

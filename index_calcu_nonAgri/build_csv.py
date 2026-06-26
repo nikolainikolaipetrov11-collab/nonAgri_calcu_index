@@ -17,6 +17,7 @@ from project_config import CONFIG
 warnings.filterwarnings("ignore")
 logging.basicConfig(level=logging.INFO, format='%(message)s')
 
+CONFIG.ensure_runtime_dirs()
 OUT_DIR = str(CONFIG.date_out_non_agri_dir)
 
 
@@ -48,6 +49,7 @@ def build_mutation_tensor():
     logging.info("=" * 70)
     logging.info("🚀 启动流 B 总装车间：时序极值张量与动态突变矩阵构建引擎")
     logging.info("=" * 70)
+    logging.info(f"特征 CSV 读取/张量输出目录: {OUT_DIR}")
 
     available_months = []
     opt_files = glob.glob(os.path.join(OUT_DIR, 'Optical_Features_out_*.csv'))
@@ -57,7 +59,8 @@ def build_mutation_tensor():
 
     available_months.sort()
     if not available_months:
-        logging.error("  ⚠️ [致命错误] 未在 date/out 目录下检测到特征文件！")
+        logging.error(f"  ⚠️ [致命错误] 未在输出目录检测到特征文件: {os.path.join(OUT_DIR, 'Optical_Features_out_*.csv')}")
+        logging.error("  请先运行 fenqutongji_nonAgri.py 生成 Optical_Features_out_月份.csv。")
         return
 
     global_df = None
