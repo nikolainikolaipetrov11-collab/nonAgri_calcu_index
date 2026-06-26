@@ -1,0 +1,56 @@
+# Python 自动生成的缓存文件，不需要提交到 Git。
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Python 本地虚拟环境，通常体积较大且每台电脑路径不同。
+.venv/
+venv/
+env/
+ENV/
+
+# 本地环境变量和敏感配置文件，例如账号、密码、私有路径等。
+.env
+.env.*
+
+# 编辑器、系统自动生成的本地文件。
+.idea/
+.vscode/
+.vs/
+*.swp
+*.swo
+Thumbs.db
+.DS_Store
+
+# 日志和临时文件。
+*.log
+*.tmp
+*.temp
+
+# 当前项目脚本生成的结果目录，不提交运行输出。
+out_nonAgri/
+
+# 常见的数据输入、中间处理、输出目录。若以后需要提交示例数据，
+# 建议新建 small_sample/ 之类的小目录并手动 git add。
+data/
+raw/
+process/
+processed/
+output/
+outputs/
+result/
+results/
+
+# 遥感/GIS 常见大体量文件和计算产物，通常不适合放进 Git。
+*.tif
+*.tiff
+*.dat
+*.img
+*.vrt
+*.ovr
+*.aux.xml
+*.npy
+*.npz
+
+# 脚本生成的表格结果一般放在输出目录中；这里不全局忽略 CSV，
+# 避免误排除以后可能需要提交的小型配置表或示例表。

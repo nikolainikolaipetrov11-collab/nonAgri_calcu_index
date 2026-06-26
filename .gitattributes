@@ -1,0 +1,7 @@
+# 统一文本文件的换行处理，避免不同电脑之间出现大量无意义的换行差异。
+* text=auto
+
+# Python 源码固定使用 LF 换行，便于跨平台运行和代码审查。
+*.py text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
