@@ -1,183 +1,318 @@
-"""Mission 2: 随机森林逐月分类 + 五折交叉验证 + 信息熵不确定性量化。
+"""训练逐月地表覆盖随机森林模型，并预测低置信度测试集标签。
 
-流程：
-1. 读取清洗后的 Train 集，宽表→逐月长表（每条样本 = 一个 parcel-month）。
-2. 按 0.8:0.2 分层划分 train_sub / val。
-3. 在 train_sub 上做 5 折交叉验证，报告总体与逐类精度。
-4. 在 train_sub 上训练最终 RF，在 val 上评估。
-5. 用全量 Train 重训 RF，对 Test 集逐月推理，输出分类结果与信息熵不确定性
-   H(Xi) = -Σ_k y_ik log y_ik（y_ik 为随机森林类概率，自然对数）。
+输入：
+    data/sample/Train_LongFormat_HighConf.csv
+    data/sample/Test_LongFormat_LowConf.csv
 
-用法:
-    python scripts/02_train_rf.py
+输出：
+    data/out/Test_LongFormat_LowConf_pred.csv
+
+说明：
+    每一行代表“一个地块 + 一个月份”。模型只学习该月份的 0/1/2/3 标签，
+    不直接预测 4-10 月完整标签串。输出保留测试集原字段，并追加预测标签、
+    置信度和四类概率，方便后续平滑、人工核查和训练回流。
 """
 from __future__ import annotations
+
 import json
+import pickle
 import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import (accuracy_score, f1_score, classification_report,
-                             confusion_matrix)
-from sklearn.model_selection import StratifiedKFold, cross_val_predict, train_test_split
+from sklearn.impute import SimpleImputer
+from sklearn.metrics import accuracy_score, classification_report, confusion_matrix, f1_score
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import to_long_monthly, feature_columns, MONTHS  # noqa: E402
+from project_config import CONFIG  # noqa: E402
 
-ROOT = Path(__file__).resolve().parents[1]
-CLEAN_DIR = ROOT / "outputs" / "01_cleaned"
-OUT_DIR = ROOT / "outputs" / "02_model"
-OUT_DIR.mkdir(parents=True, exist_ok=True)
 
-RANDOM_STATE = 42
-CLASS_NAMES = ["0_植被", "1_不透水", "2_水", "3_土壤"]
+LABEL_COL = "label"
+MONTH_COL = "month"
+ID_COL = "parcel_id"
+ORIGINAL_CONF_COL = "conf"
+LABEL_VALUES = [0, 1, 2, 3]
+LABEL_NAMES = {
+    0: "vegetation",
+    1: "building",
+    2: "water",
+    3: "soil",
+}
+NON_FEATURE_COLUMNS = {
+    ID_COL,
+    LABEL_COL,
+    ORIGINAL_CONF_COL,
+    "raw_seq",
+    "smooth_seq",
+    "final_type",
+    "confidence",
+    "need_check",
+    "stability_score",
+}
+EPS = 1e-12
 
-EPS = 1e-12  # 防 log(0)
+
+def read_long_csv(path: Path) -> pd.DataFrame:
+    """统一读取 CSV，utf-8-sig 可以兼容 Excel 打开的带 BOM 文件。"""
+    return pd.read_csv(path, encoding="utf-8-sig")
+
+
+def validate_required_columns(df: pd.DataFrame, name: str, require_label: bool) -> None:
+    required = [ID_COL, MONTH_COL]
+    if require_label:
+        required.append(LABEL_COL)
+
+    missing = [col for col in required if col not in df.columns]
+    if missing:
+        raise ValueError(f"{name} 缺少必要字段：{missing}")
+
+
+def get_feature_columns(train_df: pd.DataFrame, test_df: pd.DataFrame) -> list[str]:
+    """选择训练特征列。
+
+    这里有意排除 parcel_id、label、conf：
+    - parcel_id 只是地块编号，不是遥感特征；
+    - label/conf 是原有标注和置信度，放进模型会造成答案泄漏；
+    - month 会保留为特征，因为 4-10 月作物物候差异明显，同样的 NDVI 在不同月份含义可能不同；
+    其余训练集和测试集共有的数值列，会作为光学指数/纹理特征进入模型。
+    """
+    common_cols = [col for col in train_df.columns if col in test_df.columns]
+    features: list[str] = []
+    for col in common_cols:
+        if col in NON_FEATURE_COLUMNS:
+            continue
+        if pd.api.types.is_numeric_dtype(train_df[col]) and pd.api.types.is_numeric_dtype(test_df[col]):
+            features.append(col)
+
+    if not features:
+        raise ValueError("没有找到可用于训练的数值特征列，请检查 CSV 表头。")
+    return features
+
+
+def clean_training_rows(train_df: pd.DataFrame) -> pd.DataFrame:
+    """只保留标签明确且属于 0/1/2/3 的训练样本。"""
+    before = len(train_df)
+    cleaned = train_df.dropna(subset=[LABEL_COL]).copy()
+    cleaned[LABEL_COL] = cleaned[LABEL_COL].astype(int)
+    cleaned = cleaned[cleaned[LABEL_COL].isin(LABEL_VALUES)].copy()
+    dropped = before - len(cleaned)
+    if dropped:
+        print(f"[提示] 已跳过 {dropped} 行缺失或非法标签训练样本。")
+    return cleaned
 
 
 def entropy(proba: np.ndarray) -> np.ndarray:
-    """信息熵 H = -Σ p_k ln p_k，输入 (n, K) 概率矩阵。"""
+    """计算概率分布熵；值越高，说明模型越犹豫。"""
     p = np.clip(proba, EPS, 1.0)
     return -np.sum(p * np.log(p), axis=1)
 
 
-def build_long(csv_name: str) -> pd.DataFrame:
-    df = pd.read_csv(CLEAN_DIR / csv_name, encoding="utf-8-sig")
-    long = to_long_monthly(df)
-    # 长表内仍可能出现极少数 label 缺失（理论上 R3 已保证），兜底剔除
-    long = long.dropna(subset=["label"])
-    long["label"] = long["label"].astype(int)
-    return long
+def build_model() -> Pipeline:
+    """构建随机森林流水线。
 
-
-def evaluate(y_true, y_pred, proba, title: str) -> dict:
-    acc = accuracy_score(y_true, y_pred)
-    f1_macro = f1_score(y_true, y_pred, average="macro", zero_division=0)
-    f1_weighted = f1_score(y_true, y_pred, average="weighted", zero_division=0)
-    ent = entropy(proba)
-    report = classification_report(y_true, y_pred, target_names=CLASS_NAMES,
-                                   zero_division=0, output_dict=True)
-    lines = [f"===== {title} =====",
-             f"总体精度 OA: {acc:.4f}",
-             f"Macro-F1:   {f1_macro:.4f}",
-             f"Weighted-F1:{f1_weighted:.4f}",
-             f"不确定性 熵: mean={ent.mean():.4f} median={np.median(ent):.4f} "
-             f"max={ent.max():.4f} (ln(4)={np.log(4):.4f})",
-             "",
-             classification_report(y_true, y_pred, target_names=CLASS_NAMES, zero_division=0),
-             "混淆矩阵 (行=真,列=预):",
-             str(confusion_matrix(y_true, y_pred, labels=[0, 1, 2, 3])),
-             ""]
-    print("\n".join(lines))
-    return {"OA": acc, "macro_f1": f1_macro, "weighted_f1": f1_weighted,
-            "entropy_mean": float(ent.mean()), "entropy_median": float(np.median(ent)),
-            "entropy_max": float(ent.max()), "report": report}
-
-
-def main():
-    print("[*] 构建逐月长表 ...")
-    train_long = build_long("Train_clean.csv")
-    print(f"    Train 长表: {train_long.shape}, 月份={sorted(train_long['month'].unique())}")
-    print(f"    标签分布:\n{train_long['label'].value_counts().sort_index()}")
-
-    feats = feature_columns(train_long)
-    X = train_long[feats].values
-    y = train_long["label"].values
-
-    # ---- 0.8:0.2 分层划分 ----
-    X_tr, X_val, y_tr, y_val = train_test_split(
-        X, y, test_size=0.2, random_state=RANDOM_STATE, stratify=y)
-    print(f"[*] 划分 train_sub={X_tr.shape[0]} val={X_val.shape[0]}")
-
-    rf_params = dict(
-        n_estimators=300, max_depth=None, min_samples_leaf=2,
-        class_weight="balanced_subsample", n_jobs=-1, random_state=RANDOM_STATE,
+    SimpleImputer 用训练集每个特征的中位数填补缺失值。这样做比较稳妥：
+    遥感指数偶尔会因为云、阴影或分区统计异常出现空值，但不应让整行样本被直接丢掉。
+    """
+    rf = RandomForestClassifier(
+        n_estimators=CONFIG.get("model", "n_estimators"),
+        min_samples_leaf=CONFIG.get("model", "min_samples_leaf"),
+        class_weight="balanced_subsample",
+        n_jobs=-1,
+        random_state=CONFIG.get("model", "random_state"),
+    )
+    return Pipeline(
+        steps=[
+            ("imputer", SimpleImputer(strategy="median")),
+            ("rf", rf),
+        ]
     )
 
-    # ---- 5 折交叉验证（在 train_sub 上）----
-    print("[*] 5 折交叉验证 ...")
-    skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
-    cv_proba = cross_val_predict(RandomForestClassifier(**rf_params), X_tr, y_tr,
-                                 cv=skf, method="predict_proba", n_jobs=-1)
-    cv_pred = cv_proba.argmax(axis=1)
-    cv_metrics = evaluate(y_tr, cv_pred, cv_proba, "5折交叉验证 (train_sub, OOF)")
 
-    # 各折 OA
-    fold_oas = []
-    for k, (tr_idx, te_idx) in enumerate(skf.split(X_tr, y_tr), 1):
-        m = RandomForestClassifier(**rf_params)
-        m.fit(X_tr[tr_idx], y_tr[tr_idx])
-        oa = accuracy_score(y_tr[te_idx], m.predict(X_tr[te_idx]))
-        fold_oas.append(oa)
-        print(f"  fold {k}: OA={oa:.4f}")
-    print(f"  CV OA: {np.mean(fold_oas):.4f} ± {np.std(fold_oas):.4f}")
-
-    # ---- 在 train_sub 训练，val 评估 ----
-    print("[*] 训练最终模型 (train_sub) 并在 val 上评估 ...")
-    val_model = RandomForestClassifier(**rf_params)
-    val_model.fit(X_tr, y_tr)
-    val_proba = val_model.predict_proba(X_val)
-    val_pred = val_proba.argmax(axis=1)
-    val_metrics = evaluate(y_val, val_pred, val_proba, "验证集 val")
-
-    # ---- 全量 Train 重训，用于 Test 推理 ----
-    print("[*] 全量 Train 重训 RF -> 推理 Test ...")
-    final_model = RandomForestClassifier(**rf_params)
-    final_model.fit(X, y)
-    # 保存特征列表与模型
-    import pickle
-    with open(OUT_DIR / "rf_model.pkl", "wb") as f:
-        pickle.dump({"model": final_model, "features": feats,
-                     "classes": list(final_model.classes_)}, f)
-    (OUT_DIR / "feature_list.txt").write_text(
-        "\n".join(feats), encoding="utf-8")
-
-    # ---- Test 推理 ----
-    test_long = build_long("Test_clean.csv")
-    print(f"    Test 长表: {test_long.shape}")
-    X_te = test_long[feats].values
-    te_proba = final_model.predict_proba(X_te)
-    te_pred = te_proba.argmax(axis=1)
-    te_ent = entropy(te_proba)
-
-    out = test_long[["parcel_id", "month"]].copy()
-    out["label_pred"] = te_pred
-    for k, c in enumerate(final_model.classes_):
-        out[f"prob_{c}"] = te_proba[:, k]
-    out["entropy"] = te_ent
-    out["entropy_normalized"] = te_ent / np.log(len(final_model.classes_))  # 归一化到 [0,1]
-    out_path = OUT_DIR / "Test_predictions.csv"
-    out.to_csv(out_path, index=False, encoding="utf-8-sig")
-    print(f"[*] Test 预测 -> {out_path}")
-    print(out.head().to_string())
-
-    # ---- 汇总指标 ----
-    summary = {
-        "n_features": len(feats),
-        "train_sub_n": int(X_tr.shape[0]),
-        "val_n": int(X_val.shape[0]),
-        "cv_fold_oa_mean": float(np.mean(fold_oas)),
-        "cv_fold_oa_std": float(np.std(fold_oas)),
-        "cv_oof": cv_metrics,
-        "val": val_metrics,
-        "test_pred_n": int(len(out)),
-        "test_entropy_mean": float(te_ent.mean()),
-        "test_entropy_median": float(np.median(te_ent)),
-        "test_label_pred_dist": {int(k): int(v) for k, v in
-                                 pd.Series(te_pred).value_counts().sort_index().items()},
+def evaluate_holdout(model: Pipeline, x_val: pd.DataFrame, y_val: pd.Series) -> dict:
+    proba = model.predict_proba(x_val)
+    pred = model.predict(x_val)
+    labels_present = list(model.named_steps["rf"].classes_)
+    report_names = [f"{label}_{LABEL_NAMES.get(int(label), 'unknown')}" for label in labels_present]
+    metrics = {
+        "accuracy": float(accuracy_score(y_val, pred)),
+        "macro_f1": float(f1_score(y_val, pred, average="macro", zero_division=0)),
+        "weighted_f1": float(f1_score(y_val, pred, average="weighted", zero_division=0)),
+        "classification_report": classification_report(
+            y_val,
+            pred,
+            labels=labels_present,
+            target_names=report_names,
+            zero_division=0,
+            output_dict=True,
+        ),
+        "confusion_matrix": confusion_matrix(y_val, pred, labels=LABEL_VALUES).tolist(),
     }
-    # report 里含 numpy 类型，转可序列化
-    def _clean(o):
-        if isinstance(o, dict): return {k: _clean(v) for k, v in o.items()}
-        if isinstance(o, (list, tuple)): return [_clean(v) for v in o]
-        if isinstance(o, (np.floating,)): return float(o)
-        if isinstance(o, (np.integer,)): return int(o)
-        return o
-    (OUT_DIR / "metrics.json").write_text(
-        json.dumps(_clean(summary), ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"[*] 指标 -> {OUT_DIR / 'metrics.json'}")
+    print("[验证] holdout accuracy =", f"{metrics['accuracy']:.4f}")
+    print("[验证] holdout macro_f1 =", f"{metrics['macro_f1']:.4f}")
+    return metrics
+
+
+def append_prediction_columns(test_df: pd.DataFrame, classes: np.ndarray, proba: np.ndarray) -> pd.DataFrame:
+    out = test_df.copy()
+    class_to_index = {int(cls): idx for idx, cls in enumerate(classes)}
+
+    order = np.argsort(proba, axis=1)
+    best_idx = order[:, -1]
+    second_idx = order[:, -2] if proba.shape[1] > 1 else order[:, -1]
+
+    pred_label = classes[best_idx].astype(int)
+    pred_confidence = proba[np.arange(len(proba)), best_idx]
+    second_label = classes[second_idx].astype(int)
+    second_prob = proba[np.arange(len(proba)), second_idx]
+    prob_margin = pred_confidence - second_prob
+    pred_entropy = entropy(proba)
+    max_entropy = np.log(len(classes)) if len(classes) > 1 else 1.0
+    high_conf_threshold = CONFIG.get("model", "high_confidence_threshold")
+    high_conf_margin = CONFIG.get("model", "high_confidence_margin")
+    is_high_confidence = (pred_confidence >= high_conf_threshold) & (prob_margin >= high_conf_margin)
+
+    # 追加字段放在原表字段之后，尽量保持原 CSV 结构，同时明确区分原 label/conf 与模型预测结果。
+    out["pred_label"] = pred_label
+    out["pred_label_name"] = [LABEL_NAMES.get(int(label), "unknown") for label in pred_label]
+    out["pred_confidence"] = pred_confidence
+    out["pred_second_label"] = second_label
+    out["pred_second_label_name"] = [LABEL_NAMES.get(int(label), "unknown") for label in second_label]
+    out["pred_second_prob"] = second_prob
+    # margin 越大，说明第一预测类别比第二候选类别优势越明显，更适合筛选高置信结果。
+    out["pred_prob_margin"] = prob_margin
+    out["pred_entropy"] = pred_entropy
+    out["pred_uncertainty"] = pred_entropy / max_entropy
+    out["is_high_confidence"] = is_high_confidence
+    out["need_check"] = ~is_high_confidence
+
+    for label in LABEL_VALUES:
+        if label in class_to_index:
+            out[f"prob_{label}_{LABEL_NAMES[label]}"] = proba[:, class_to_index[label]]
+        else:
+            # 正常四类训练集都会存在；这里兜底是为了防止某类样本意外缺失时输出字段不丢。
+            out[f"prob_{label}_{LABEL_NAMES[label]}"] = 0.0
+    return out
+
+
+def save_artifacts(model: Pipeline, features: list[str], metrics: dict, output_csv: Path) -> None:
+    model_path = output_csv.with_name("rf_monthly_label_model.pkl")
+    feature_path = output_csv.with_name("rf_monthly_feature_list.txt")
+    metric_path = output_csv.with_name("rf_monthly_metrics.json")
+
+    with model_path.open("wb") as f:
+        pickle.dump({"model": model, "features": features, "label_names": LABEL_NAMES}, f)
+    feature_path.write_text("\n".join(features), encoding="utf-8")
+    metric_path.write_text(json.dumps(metrics, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    print(f"[输出] 模型文件：{model_path}")
+    print(f"[输出] 特征列表：{feature_path}")
+    print(f"[输出] 验证指标：{metric_path}")
+
+
+def save_high_confidence_subset(result: pd.DataFrame, output_path: Path) -> Path:
+    """额外保存高置信预测子集，避免低置信样本混入自动判定结果。"""
+    high_conf_path = output_path.with_name(output_path.stem + "_highconf.csv")
+    high_conf = result[result["is_high_confidence"]].copy()
+    high_conf.to_csv(high_conf_path, index=False, encoding="utf-8-sig")
+    print(f"[输出] 高置信预测子集：{high_conf_path}")
+    print(f"[输出] 高置信预测行数：{len(high_conf)} / {len(result)}")
+    return high_conf_path
+
+
+def main() -> None:
+    errors = CONFIG.validate_for_monthly_model()
+    if errors:
+        raise FileNotFoundError(CONFIG.format_errors("逐月标签训练预测输入不完整：", errors))
+
+    CONFIG.ensure_runtime_dirs()
+    train_path = CONFIG.train_long_csv
+    test_path = CONFIG.test_long_csv
+    output_path = CONFIG.test_prediction_csv
+
+    print(f"[读取] 训练集：{train_path}")
+    train_df = read_long_csv(train_path)
+    print(f"[读取] 测试集：{test_path}")
+    test_df = read_long_csv(test_path)
+
+    validate_required_columns(train_df, "训练集", require_label=True)
+    validate_required_columns(test_df, "测试集", require_label=False)
+    train_df = clean_training_rows(train_df)
+
+    features = get_feature_columns(train_df, test_df)
+    print(f"[特征] 共使用 {len(features)} 个特征：{', '.join(features)}")
+    print("[标签] 训练集标签分布：")
+    print(train_df[LABEL_COL].value_counts().sort_index().to_string())
+
+    x = train_df[features]
+    y = train_df[LABEL_COL]
+
+    x_train, x_val, y_train, y_val = train_test_split(
+        x,
+        y,
+        test_size=0.2,
+        random_state=CONFIG.get("model", "random_state"),
+        stratify=y,
+    )
+
+    print("[训练] 随机森林 holdout 训练与验证 ...")
+    holdout_model = build_model()
+    holdout_model.fit(x_train, y_train)
+    metrics = evaluate_holdout(holdout_model, x_val, y_val)
+
+    print("[训练] 使用全量高置信度训练集重新训练最终模型 ...")
+    final_model = build_model()
+    final_model.fit(x, y)
+
+    print("[预测] 预测低置信度测试集逐月标签 ...")
+    test_proba = final_model.predict_proba(test_df[features])
+    result = append_prediction_columns(
+        test_df=test_df,
+        classes=final_model.named_steps["rf"].classes_,
+        proba=test_proba,
+    )
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    result.to_csv(output_path, index=False, encoding="utf-8-sig")
+    high_conf_path = save_high_confidence_subset(result, output_path)
+    print(f"[输出] 预测结果：{output_path}")
+    print(f"[输出] 预测行数：{len(result)}")
+    print("[输出] 预测标签分布：")
+    print(result["pred_label"].value_counts().sort_index().to_string())
+    print("[输出] 高置信预测标签分布：")
+    print(result.loc[result["is_high_confidence"], "pred_label"].value_counts().sort_index().to_string())
+
+    metrics["train_rows"] = int(len(train_df))
+    metrics["test_rows"] = int(len(test_df))
+    metrics["features"] = features
+    metrics["prediction_output"] = str(output_path)
+    metrics["high_confidence_output"] = str(high_conf_path)
+    metrics["test_pred_label_distribution"] = {
+        int(label): int(count)
+        for label, count in result["pred_label"].value_counts().sort_index().items()
+    }
+    metrics["high_confidence_rule"] = {
+        "pred_confidence_min": CONFIG.get("model", "high_confidence_threshold"),
+        "pred_prob_margin_min": CONFIG.get("model", "high_confidence_margin"),
+    }
+    metrics["high_confidence_rows"] = int(result["is_high_confidence"].sum())
+    metrics["high_confidence_rate"] = float(result["is_high_confidence"].mean())
+    metrics["high_confidence_label_distribution"] = {
+        int(label): int(count)
+        for label, count in result.loc[result["is_high_confidence"], "pred_label"]
+        .value_counts()
+        .sort_index()
+        .items()
+    }
+    metrics["test_pred_confidence_mean"] = float(result["pred_confidence"].mean())
+    metrics["test_pred_confidence_median"] = float(result["pred_confidence"].median())
+    metrics["test_pred_prob_margin_mean"] = float(result["pred_prob_margin"].mean())
+    metrics["test_pred_prob_margin_median"] = float(result["pred_prob_margin"].median())
+
+    save_artifacts(final_model, features, metrics, output_path)
 
 
 if __name__ == "__main__":

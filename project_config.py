@@ -1,11 +1,10 @@
-"""
-非农化指数计算项目的统一路径与运行参数配置。
+"""非农化指数计算项目的统一路径与运行参数配置。
 
-这个文件放在项目根目录，三个脚本都会从这里读取路径。
+这个文件放在项目根目录，供特征计算、汇总、训练预测脚本统一读取路径。
 默认约定：
-1. GF-1 原始影像只读取 F:/test/date/raw，不在本项目中复制原始影像。
-2. 中间镶嵌结果和最终 CSV/NPY 输出都写到本项目 out_nonAgri 目录下。
-3. 地块矢量 shp 如不在默认位置，请用 NONAGRI_PARCEL_SHP 环境变量指定。
+1. GF-1 原始影像只从 F:/test/date/raw 读取，不复制到本项目目录。
+2. 中间结果默认写入 out_nonAgri/process。
+3. 样本训练和预测结果默认放在 data/sample 与 data/out。
 """
 from __future__ import annotations
 
@@ -21,7 +20,7 @@ def _env_path(name: str, default: Path) -> Path:
 
 
 def _env_int(name: str, default: int) -> int:
-    """读取整数类环境变量；填写错误时退回默认值，避免脚本直接崩溃。"""
+    """读取整数类环境变量；填写错误时回退到默认值，避免脚本直接崩溃。"""
     value = os.environ.get(name)
     if not value:
         return default
@@ -37,11 +36,11 @@ class ProjectConfig:
     def __init__(self) -> None:
         self.project_root = Path(__file__).resolve().parent
 
-        # 原非粮化项目的数据根目录。GF-1 原始影像统一从 date_root/raw 读取。
+        # 原始 GF-1 影像统一从 date_root/raw 读取。
         self.date_root = _env_path("NONAGRI_DATE_ROOT", Path("F:/test/date"))
         self.date_raw_dir = _env_path("NONAGRI_RAW_DIR", self.date_root / "raw")
 
-        # 本项目独立运行时，派生数据都放回当前项目目录，避免污染原项目目录。
+        # 派生数据写回当前项目目录，避免污染原始影像目录。
         self.date_out_non_agri_dir = _env_path(
             "NONAGRI_OUT_DIR",
             self.project_root / "out_nonAgri",
@@ -49,6 +48,22 @@ class ProjectConfig:
         self.date_process_dir = _env_path(
             "NONAGRI_PROCESS_DIR",
             self.date_out_non_agri_dir / "process",
+        )
+
+        # 本次随机森林逐月标签训练使用的样本路径。
+        self.sample_dir = _env_path("NONAGRI_SAMPLE_DIR", self.project_root / "data" / "sample")
+        self.prediction_out_dir = _env_path("NONAGRI_PRED_OUT_DIR", self.project_root / "data" / "out")
+        self.train_long_csv = _env_path(
+            "NONAGRI_TRAIN_LONG_CSV",
+            self.sample_dir / "Train_LongFormat_HighConf.csv",
+        )
+        self.test_long_csv = _env_path(
+            "NONAGRI_TEST_LONG_CSV",
+            self.sample_dir / "Test_LongFormat_LowConf.csv",
+        )
+        self.test_prediction_csv = _env_path(
+            "NONAGRI_TEST_PRED_CSV",
+            self.prediction_out_dir / "Test_LongFormat_LowConf_pred.csv",
         )
 
         self.parcel_shp = self._detect_parcel_shp()
@@ -60,9 +75,17 @@ class ProjectConfig:
                 "chunk_size": _env_int("NONAGRI_CHUNK_SIZE", 1024),
                 "mosaic_chunk_size": _env_int("NONAGRI_MOSAIC_CHUNK_SIZE", 4096),
                 "max_workers": _env_int("NONAGRI_MAX_WORKERS", default_workers),
-                # 现有张量构建逻辑按 7 个月时序预留维度。
-                "full_months": [1, 2, 3, 4, 5, 6, 7],
-            }
+                # 4-10 月一共 7 个月，后续序列平滑会按这个长度组织结果。
+                "full_months": [4, 5, 6, 7, 8, 9, 10],
+            },
+            "model": {
+                "random_state": _env_int("NONAGRI_RANDOM_STATE", 42),
+                "n_estimators": _env_int("NONAGRI_RF_TREES", 300),
+                "min_samples_leaf": _env_int("NONAGRI_RF_MIN_LEAF", 2),
+                # 高置信预测不是把概率硬调高，而是筛选“最高概率高、且第一第二类别差距大”的结果。
+                "high_confidence_threshold": float(os.environ.get("NONAGRI_HIGH_CONF_THRESHOLD", "0.80")),
+                "high_confidence_margin": float(os.environ.get("NONAGRI_HIGH_CONF_MARGIN", "0.30")),
+            },
         }
 
     def _detect_parcel_shp(self) -> Path:
@@ -90,19 +113,27 @@ class ProjectConfig:
         """创建脚本输出目录；不会创建或复制 raw 原始影像目录。"""
         self.date_out_non_agri_dir.mkdir(parents=True, exist_ok=True)
         self.date_process_dir.mkdir(parents=True, exist_ok=True)
+        self.prediction_out_dir.mkdir(parents=True, exist_ok=True)
 
     def validate_for_optical(self) -> list[str]:
         errors = self._validate_common_inputs()
         if self.date_raw_dir.exists():
             month_dirs = [p for p in self.date_raw_dir.iterdir() if p.is_dir()]
             if not month_dirs:
-                errors.append(
-                    f"GF-1 原始影像目录没有月份子目录：{self.date_raw_dir}"
-                )
+                errors.append(f"GF-1 原始影像目录没有月份子目录：{self.date_raw_dir}")
         return errors
 
     def validate_for_texture(self) -> list[str]:
         return self._validate_common_inputs()
+
+    def validate_for_monthly_model(self) -> list[str]:
+        """检查逐月标签训练和预测需要的长表 CSV 是否存在。"""
+        errors: list[str] = []
+        if not self.train_long_csv.exists():
+            errors.append(f"训练集 CSV 不存在：{self.train_long_csv}")
+        if not self.test_long_csv.exists():
+            errors.append(f"测试集 CSV 不存在：{self.test_long_csv}")
+        return errors
 
     def _validate_common_inputs(self) -> list[str]:
         errors: list[str] = []
@@ -129,6 +160,11 @@ class ProjectConfig:
             f"date_raw_dir = {self.date_raw_dir}",
             f"date_process_dir = {self.date_process_dir}",
             f"date_out_non_agri_dir = {self.date_out_non_agri_dir}",
+            f"sample_dir = {self.sample_dir}",
+            f"prediction_out_dir = {self.prediction_out_dir}",
+            f"train_long_csv = {self.train_long_csv}",
+            f"test_long_csv = {self.test_long_csv}",
+            f"test_prediction_csv = {self.test_prediction_csv}",
             f"parcel_shp = {self.parcel_shp}",
             f"max_workers = {self.get('processing', 'max_workers')}",
         ]
