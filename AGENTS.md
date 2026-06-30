@@ -113,7 +113,8 @@ smooth_seq = 0002222
 1. `index_calcu_nonAgri\fenqutongji_nonAgri.py`：读取 GF-1 原始影像，进行分区统计、指数计算和中间结果输出。
 2. `index_calcu_nonAgri\extract_texture_nonAgri.py`：提取纹理相关指标。
 3. `index_calcu_nonAgri\build_csv.py`：汇总前面步骤结果，生成最终 CSV / NPY 等输出文件。
-4. `02_train_rf.py`：如涉及随机森林训练或预测，应注意保留月度概率、原始标签和后处理所需字段。
+4. `index_calcu_nonAgri\build_long_csv.py`：汇总前面步骤结果，生成逐地块、逐月份的长表 CSV。
+5. `02_train_rf.py`：如涉及随机森林训练或预测，应注意保留月度概率、原始标签和后处理所需字段。
 
 请在实际项目根目录下运行；例如公司电脑通常是 `E:\nonAgri_calcu_Index`：
 
@@ -122,6 +123,7 @@ python project_config.py
 python index_calcu_nonAgri\fenqutongji_nonAgri.py
 python index_calcu_nonAgri\extract_texture_nonAgri.py
 python index_calcu_nonAgri\build_csv.py
+python index_calcu_nonAgri\build_long_csv.py
 ```
 
 如果需要临时指定地块矢量文件，可以在 PowerShell 中设置环境变量：
@@ -189,6 +191,7 @@ Remove-Item "C:\path\to\file.txt"
 
 ```powershell
 python -m py_compile project_config.py index_calcu_nonAgri\fenqutongji_nonAgri.py index_calcu_nonAgri\extract_texture_nonAgri.py index_calcu_nonAgri\build_csv.py 02_train_rf.py
+python -m py_compile index_calcu_nonAgri\build_long_csv.py
 ```
 
 如果因为缺少外部影像、矢量文件、Python 包、训练数据或运行环境导致无法完整验证，应在回复中明确说明没有验证到哪一步，以及缺少什么条件。

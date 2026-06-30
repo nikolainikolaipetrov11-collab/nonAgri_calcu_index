@@ -71,6 +71,19 @@ class ProjectConfig:
             "NONAGRI_TEST_PRED_CSV",
             self.prediction_out_dir / "Test_LongFormat_LowConf_pred.csv",
         )
+        # 特征合成结果仍放在 out_nonAgri，和逐月光学/纹理 CSV、宽表结果放在一起，便于检查。
+        self.feature_long_csv = _env_path(
+            "NONAGRI_FEATURE_LONG_CSV",
+            self.date_out_non_agri_dir / "Dynamic_TimeSeries_LongTable.csv",
+        )
+        self.feature_wide_csv = _env_path(
+            "NONAGRI_FEATURE_WIDE_CSV",
+            self.date_out_non_agri_dir / "Dynamic_TimeSeries_WideTable_Mutation.csv",
+        )
+        self.feature_tensor_npy = _env_path(
+            "NONAGRI_FEATURE_TENSOR_NPY",
+            self.date_out_non_agri_dir / "Dynamic_TimeSeries_Tensor.npy",
+        )
 
         self.parcel_shp = self._detect_parcel_shp()
 
@@ -122,6 +135,10 @@ class ProjectConfig:
         self.date_out_non_agri_dir.mkdir(parents=True, exist_ok=True)
         self.date_process_dir.mkdir(parents=True, exist_ok=True)
         self.prediction_out_dir.mkdir(parents=True, exist_ok=True)
+        # 这些是脚本生成的派生结果；创建父目录即可，不会提前创建或覆盖文件。
+        self.feature_long_csv.parent.mkdir(parents=True, exist_ok=True)
+        self.feature_wide_csv.parent.mkdir(parents=True, exist_ok=True)
+        self.feature_tensor_npy.parent.mkdir(parents=True, exist_ok=True)
 
     def validate_for_optical(self) -> list[str]:
         errors = self._validate_common_inputs()
@@ -174,6 +191,9 @@ class ProjectConfig:
             f"train_long_csv = {self.train_long_csv}",
             f"test_long_csv = {self.test_long_csv}",
             f"test_prediction_csv = {self.test_prediction_csv}",
+            f"feature_long_csv = {self.feature_long_csv}",
+            f"feature_wide_csv = {self.feature_wide_csv}",
+            f"feature_tensor_npy = {self.feature_tensor_npy}",
             f"parcel_shp = {self.parcel_shp}",
             f"max_workers = {self.get('processing', 'max_workers')}",
         ]

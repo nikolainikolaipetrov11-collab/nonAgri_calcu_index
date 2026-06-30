@@ -150,10 +150,10 @@ def build_mutation_tensor():
     if ndvi_cols: global_df['MAX_DROP_NDVI_q05'] = global_df[ndvi_cols].min(axis=1) # 负值越小代表植被破坏越惨烈
 
     # 落盘保存
-    wide_csv_path = os.path.join(OUT_DIR, 'Dynamic_TimeSeries_WideTable_Mutation.csv')
+    wide_csv_path = CONFIG.feature_wide_csv
     global_df.to_csv(wide_csv_path, index=False, encoding='utf-8-sig')
 
-    tensor_npy_path = os.path.join(OUT_DIR, 'Dynamic_TimeSeries_Tensor.npy')
+    tensor_npy_path = CONFIG.feature_tensor_npy
     np.save(tensor_npy_path, tensor_3d)
 
     logging.info("\n" + "=" * 70)
