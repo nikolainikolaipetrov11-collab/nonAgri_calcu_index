@@ -115,7 +115,7 @@ smooth_seq = 0002222
 3. `index_calcu_nonAgri\build_csv.py`：汇总前面步骤结果，生成最终 CSV / NPY 等输出文件。
 4. `02_train_rf.py`：如涉及随机森林训练或预测，应注意保留月度概率、原始标签和后处理所需字段。
 
-请在项目根目录 `F:\nonAgri_calcu_Index` 下运行：
+请在实际项目根目录下运行；例如公司电脑通常是 `E:\nonAgri_calcu_Index`：
 
 ```powershell
 python project_config.py
@@ -127,16 +127,17 @@ python index_calcu_nonAgri\build_csv.py
 如果需要临时指定地块矢量文件，可以在 PowerShell 中设置环境变量：
 
 ```powershell
-$env:NONAGRI_PARCEL_SHP="F:\你的路径\parcel.shp"
+$env:NONAGRI_PARCEL_SHP="E:\test\shp\huocheng_dk_260605.shp"
 ```
 
 ## 路径与数据约定
 
-- 项目根目录：`F:\nonAgri_calcu_Index`
-- 主要代码目录：`F:\nonAgri_calcu_Index\index_calcu_nonAgri`
-- 默认输出目录：`F:\nonAgri_calcu_Index\out_nonAgri`
-- 中间过程输出通常放在：`F:\nonAgri_calcu_Index\out_nonAgri\process`
-- GF-1 原始影像只从 `F:\test\date\raw` 读取，不会复制到本项目目录。
+- 项目根目录：默认使用当前 `project_config.py` 所在目录，例如公司电脑为 `E:\nonAgri_calcu_Index`
+- 主要代码目录：`<项目根目录>\index_calcu_nonAgri`
+- 默认输出目录：`<项目根目录>\out_nonAgri`
+- 中间过程输出通常放在：`<项目根目录>\out_nonAgri\process`
+- GF-1 原始影像只从同盘符的 `<盘符>:\test\date\raw` 读取，不会复制到本项目目录。
+- 地块 shp 默认使用同盘符的 `<盘符>:\test\shp\huocheng_dk_260605.shp`；如果文件名或位置变化，请用 `NONAGRI_PARCEL_SHP` 指定实际文件。
 
 输入数据、输出目录、矢量文件位置等应通过 `project_config.py` 或环境变量控制。除非用户明确要求，不要把本机临时路径直接写死到多个脚本中。
 

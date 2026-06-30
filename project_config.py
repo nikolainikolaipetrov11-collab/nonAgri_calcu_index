@@ -2,7 +2,8 @@
 
 这个文件放在项目根目录，供特征计算、汇总、训练预测脚本统一读取路径。
 默认约定：
-1. GF-1 原始影像只从 F:/test/date/raw 读取，不复制到本项目目录。
+1. GF-1 原始影像只从同盘符的 test/date/raw 读取，不复制到本项目目录。
+   例如项目在 E:/nonAgri_calcu_Index 时，默认读取 E:/test/date/raw。
 2. 中间结果默认写入 out_nonAgri/process。
 3. 样本训练和预测结果默认放在 data/sample 与 data/out。
 """
@@ -36,8 +37,13 @@ class ProjectConfig:
     def __init__(self) -> None:
         self.project_root = Path(__file__).resolve().parent
 
+        # 原始数据默认放在项目同一盘符的 test 目录下。
+        # 这样公司电脑项目在 E 盘时会自动读 E:/test，当前沙盒在 F 盘时会自动读 F:/test。
+        default_test_root = Path(f"{self.project_root.drive}/test")
+        self.test_root = _env_path("NONAGRI_TEST_ROOT", default_test_root)
+
         # 原始 GF-1 影像统一从 date_root/raw 读取。
-        self.date_root = _env_path("NONAGRI_DATE_ROOT", Path("F:/test/date"))
+        self.date_root = _env_path("NONAGRI_DATE_ROOT", self.test_root / "date")
         self.date_raw_dir = _env_path("NONAGRI_RAW_DIR", self.date_root / "raw")
 
         # 派生数据写回当前项目目录，避免污染原始影像目录。
@@ -94,7 +100,9 @@ class ProjectConfig:
             return Path(env_value).expanduser().resolve()
 
         candidates = [
+            self.test_root / "shp" / "huocheng_dk_260605.shp",
             self.date_root / "parcel.shp",
+            self.test_root / "shp" / "parcel.shp",
             self.date_root / "shp" / "parcel.shp",
             self.date_root / "vector" / "parcel.shp",
             self.project_root / "data" / "parcel.shp",
@@ -103,7 +111,7 @@ class ProjectConfig:
             if candidate.exists():
                 return candidate.resolve()
 
-        # 找不到时返回最常见的默认位置，校验函数会给出明确错误说明。
+        # 找不到时返回项目固定的 shp 名称位置，校验函数会给出明确错误说明。
         return candidates[0].resolve()
 
     def get(self, section: str, key: str) -> Any:
@@ -156,6 +164,7 @@ class ProjectConfig:
     def summary_lines(self) -> list[str]:
         return [
             f"project_root = {self.project_root}",
+            f"test_root = {self.test_root}",
             f"date_root = {self.date_root}",
             f"date_raw_dir = {self.date_raw_dir}",
             f"date_process_dir = {self.date_process_dir}",
