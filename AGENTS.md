@@ -112,7 +112,7 @@ smooth_seq = 0002222
 
 1. `index_calcu_nonAgri\fenqutongji_nonAgri.py`：读取 GF-1 原始影像，进行分区统计、指数计算和中间结果输出。
 2. `index_calcu_nonAgri\extract_texture_nonAgri.py`：提取纹理相关指标。
-3. `index_calcu_nonAgri\build_csv.py`：汇总前面步骤结果，生成最终 CSV / NPY 等输出文件。
+3. `index_calcu_nonAgri\build_csv.py`：汇总前面步骤结果，生成时序宽表 CSV 和 3D 张量 NPY。
 4. `index_calcu_nonAgri\build_long_csv.py`：汇总前面步骤结果，生成逐地块、逐月份的长表 CSV。
 5. `02_train_rf.py`：如涉及随机森林训练或预测，应注意保留月度概率、原始标签和后处理所需字段。
 
@@ -140,8 +140,13 @@ $env:NONAGRI_PARCEL_SHP="E:\test\shp\huocheng_dk_260605.shp"
 - 中间过程输出通常放在：`<项目根目录>\out_nonAgri\process`
 - GF-1 原始影像只从同盘符的 `<盘符>:\test\date\raw` 读取，不会复制到本项目目录。
 - 地块 shp 默认使用同盘符的 `<盘符>:\test\shp\huocheng_dk_260605.shp`；如果文件名或位置变化，请用 `NONAGRI_PARCEL_SHP` 指定实际文件。
+- 宽表默认输出：`<项目根目录>\out_nonAgri\Dynamic_TimeSeries_WideTable_Mutation.csv`
+- 长表默认输出：`<项目根目录>\out_nonAgri\Dynamic_TimeSeries_LongTable.csv`
+- 张量默认输出：`<项目根目录>\out_nonAgri\Dynamic_TimeSeries_Tensor.npy`
 
 输入数据、输出目录、矢量文件位置等应通过 `project_config.py` 或环境变量控制。除非用户明确要求，不要把本机临时路径直接写死到多个脚本中。
+
+`build_csv.py` 和 `build_long_csv.py` 当前对新版、旧版 `project_config.py` 做了兼容：优先使用 `feature_wide_csv`、`feature_long_csv`、`feature_tensor_npy` 等集中配置；如果公司电脑上配置文件暂未同步，会自动回退到上面的默认输出文件。尽管如此，实际部署时仍应尽量同步最新版 `project_config.py`，避免不同脚本读到不一致的路径配置。
 
 ## 代码修改原则
 
@@ -193,6 +198,14 @@ Remove-Item "C:\path\to\file.txt"
 python -m py_compile project_config.py index_calcu_nonAgri\fenqutongji_nonAgri.py index_calcu_nonAgri\extract_texture_nonAgri.py index_calcu_nonAgri\build_csv.py 02_train_rf.py
 python -m py_compile index_calcu_nonAgri\build_long_csv.py
 ```
+
+如果刚修改过路径配置，建议先运行：
+
+```powershell
+python project_config.py
+```
+
+确认 `date_raw_dir`、`parcel_shp`、`feature_wide_csv`、`feature_long_csv` 和 `feature_tensor_npy` 都指向预期位置，再运行完整流程。
 
 如果因为缺少外部影像、矢量文件、Python 包、训练数据或运行环境导致无法完整验证，应在回复中明确说明没有验证到哪一步，以及缺少什么条件。
 

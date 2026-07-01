@@ -33,7 +33,8 @@ CONFIG.ensure_runtime_dirs()
 # 输入逐月特征 CSV 和输出长表都统一走 project_config.py，避免公司 E 盘和个人 F 盘来回改脚本。
 OUT_DIR = CONFIG.date_out_non_agri_dir
 FULL_MONTHS = CONFIG.get("processing", "full_months")
-OUTPUT_CSV = CONFIG.feature_long_csv
+# 优先使用新版 project_config.py 中的长表路径；若公司电脑上配置文件暂未同步，也回退到默认文件名。
+OUTPUT_CSV = Path(getattr(CONFIG, "feature_long_csv", OUT_DIR / "Dynamic_TimeSeries_LongTable.csv"))
 MOUTH_COLUMN = "mouth"
 
 # These three texture columns are expected from extract_texture_nonAgri.py.

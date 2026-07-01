@@ -19,9 +19,17 @@ logging.basicConfig(level=logging.INFO, format='%(message)s')
 
 CONFIG.ensure_runtime_dirs()
 OUT_DIR = str(CONFIG.date_out_non_agri_dir)
+OUT_PATH = Path(OUT_DIR)
 
 
 FULL_MONTHS = CONFIG.get("processing", "full_months")
+# 优先使用新版 project_config.py 的集中输出路径；若配置文件未同步，回退到 out_nonAgri 默认文件名。
+FEATURE_WIDE_CSV = Path(
+    getattr(CONFIG, "feature_wide_csv", OUT_PATH / "Dynamic_TimeSeries_WideTable_Mutation.csv")
+)
+FEATURE_TENSOR_NPY = Path(
+    getattr(CONFIG, "feature_tensor_npy", OUT_PATH / "Dynamic_TimeSeries_Tensor.npy")
+)
 
 # ==========================================
 # 核心特征罗盘 (38维)
@@ -150,10 +158,10 @@ def build_mutation_tensor():
     if ndvi_cols: global_df['MAX_DROP_NDVI_q05'] = global_df[ndvi_cols].min(axis=1) # 负值越小代表植被破坏越惨烈
 
     # 落盘保存
-    wide_csv_path = CONFIG.feature_wide_csv
+    wide_csv_path = FEATURE_WIDE_CSV
     global_df.to_csv(wide_csv_path, index=False, encoding='utf-8-sig')
 
-    tensor_npy_path = CONFIG.feature_tensor_npy
+    tensor_npy_path = FEATURE_TENSOR_NPY
     np.save(tensor_npy_path, tensor_3d)
 
     logging.info("\n" + "=" * 70)
