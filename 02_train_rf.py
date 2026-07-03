@@ -9,6 +9,7 @@
 
 说明：
     每一行代表“一个地块 + 一个月份”。模型只学习该月份的 0/1/2/3 标签，
+    训练阶段默认只使用 4-9 月样本，不使用 10 月样本。
     不直接预测 4-10 月完整标签串。输出保留测试集原字段，并追加预测标签、
     置信度和四类概率，方便后续平滑、人工核查和训练回流。
 """
@@ -42,6 +43,8 @@ LABEL_NAMES = {
     2: "water",
     3: "soil",
 }
+# 训练只使用 4-9 月。10 月通常接近收割、裸地或物候末期，容易把模型对生长季中期的判断带偏。
+TRAIN_MONTHS = [4, 5, 6, 7, 8, 9]
 NON_FEATURE_COLUMNS = {
     ID_COL,
     LABEL_COL,
@@ -77,7 +80,7 @@ def get_feature_columns(train_df: pd.DataFrame, test_df: pd.DataFrame) -> list[s
     这里有意排除 parcel_id、label、conf：
     - parcel_id 只是地块编号，不是遥感特征；
     - label/conf 是原有标注和置信度，放进模型会造成答案泄漏；
-    - month 会保留为特征，因为 4-10 月作物物候差异明显，同样的 NDVI 在不同月份含义可能不同；
+    - month 会保留为特征，因为 4-9 月作物物候差异明显，同样的 NDVI 在不同月份含义可能不同；
     其余训练集和测试集共有的数值列，会作为光学指数/纹理特征进入模型。
     """
     common_cols = [col for col in train_df.columns if col in test_df.columns]
@@ -103,6 +106,21 @@ def clean_training_rows(train_df: pd.DataFrame) -> pd.DataFrame:
     if dropped:
         print(f"[提示] 已跳过 {dropped} 行缺失或非法标签训练样本。")
     return cleaned
+
+
+def filter_training_months(train_df: pd.DataFrame) -> pd.DataFrame:
+    """只保留指定月份的训练样本，避免 10 月样本参与模型训练。"""
+    before = len(train_df)
+    # 先转成数值再判断月份，避免 Excel/CSV 把 month 读成文本时误删 4-9 月样本。
+    month_numeric = pd.to_numeric(train_df[MONTH_COL], errors="coerce")
+    filtered = train_df[month_numeric.isin(TRAIN_MONTHS)].copy()
+    filtered[MONTH_COL] = month_numeric.loc[filtered.index].astype(int)
+    dropped = before - len(filtered)
+    if dropped:
+        print(f"[提示] 已跳过 {dropped} 行非 4-9 月训练样本。")
+    if filtered.empty:
+        raise ValueError("按 4-9 月过滤后训练集为空，请检查训练 CSV 的 month 字段。")
+    return filtered
 
 
 def entropy(proba: np.ndarray) -> np.ndarray:
@@ -213,16 +231,6 @@ def save_artifacts(model: Pipeline, features: list[str], metrics: dict, output_c
     print(f"[输出] 验证指标：{metric_path}")
 
 
-def save_high_confidence_subset(result: pd.DataFrame, output_path: Path) -> Path:
-    """额外保存高置信预测子集，避免低置信样本混入自动判定结果。"""
-    high_conf_path = output_path.with_name(output_path.stem + "_highconf.csv")
-    high_conf = result[result["is_high_confidence"]].copy()
-    high_conf.to_csv(high_conf_path, index=False, encoding="utf-8-sig")
-    print(f"[输出] 高置信预测子集：{high_conf_path}")
-    print(f"[输出] 高置信预测行数：{len(high_conf)} / {len(result)}")
-    return high_conf_path
-
-
 def main() -> None:
     errors = CONFIG.validate_for_monthly_model()
     if errors:
@@ -241,9 +249,13 @@ def main() -> None:
     validate_required_columns(train_df, "训练集", require_label=True)
     validate_required_columns(test_df, "测试集", require_label=False)
     train_df = clean_training_rows(train_df)
+    train_df = filter_training_months(train_df)
 
     features = get_feature_columns(train_df, test_df)
     print(f"[特征] 共使用 {len(features)} 个特征：{', '.join(features)}")
+    print(f"[月份] 训练只使用这些月份：{TRAIN_MONTHS}")
+    print("[月份] 训练集月份分布：")
+    print(train_df[MONTH_COL].value_counts().sort_index().to_string())
     print("[标签] 训练集标签分布：")
     print(train_df[LABEL_COL].value_counts().sort_index().to_string())
 
@@ -277,8 +289,7 @@ def main() -> None:
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     result.to_csv(output_path, index=False, encoding="utf-8-sig")
-    high_conf_path = save_high_confidence_subset(result, output_path)
-    print(f"[输出] 预测结果：{output_path}")
+    print(f"[输出] 统一预测结果：{output_path}")
     print(f"[输出] 预测行数：{len(result)}")
     print("[输出] 预测标签分布：")
     print(result["pred_label"].value_counts().sort_index().to_string())
@@ -287,9 +298,13 @@ def main() -> None:
 
     metrics["train_rows"] = int(len(train_df))
     metrics["test_rows"] = int(len(test_df))
+    metrics["train_months"] = TRAIN_MONTHS
+    metrics["train_month_distribution"] = {
+        int(month): int(count)
+        for month, count in train_df[MONTH_COL].value_counts().sort_index().items()
+    }
     metrics["features"] = features
     metrics["prediction_output"] = str(output_path)
-    metrics["high_confidence_output"] = str(high_conf_path)
     metrics["test_pred_label_distribution"] = {
         int(label): int(count)
         for label, count in result["pred_label"].value_counts().sort_index().items()
