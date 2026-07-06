@@ -152,7 +152,7 @@ smooth_seq = 0002222
 4. `index_calcu_nonAgri\build_long_csv.py`：汇总前面步骤结果，生成逐地块、逐月份的长表 CSV。
 5. `02_train_rf.py`：如涉及随机森林训练或预测，应注意保留月度概率、原始标签和后处理所需字段。
 
-请在实际项目根目录下运行；例如公司电脑通常是 `E:\nonAgri_calcu_Index`：
+请在当前移动固态硬盘中的项目根目录下运行。真实使用中，这块硬盘插到不同电脑后盘符可能变成 `E:`、`F:` 或其他盘符，因此不要把运行命令或代码路径写死为某一个固定盘符。先进入当前实际盘符下的项目目录，例如 `<当前盘符>:\nonAgri_calcu_Index`：
 
 ```powershell
 python project_config.py
@@ -170,17 +170,19 @@ $env:NONAGRI_PARCEL_SHP="E:\test\shp\huocheng_dk_260605.shp"
 
 ## 路径与数据约定
 
-- 项目根目录：默认使用当前 `project_config.py` 所在目录，例如公司电脑为 `E:\nonAgri_calcu_Index`
+- 项目真实部署在可移动固态硬盘上，Windows 分配的盘符会随电脑变化。代码必须按“当前项目所在盘符”自动定位路径，不能假定永远是 `E:` 或 `F:`。
+- 项目根目录：默认使用当前 `project_config.py` 所在目录，例如 `<当前盘符>:\nonAgri_calcu_Index`。
+- `project_config.py` 会读取自身所在目录，得到当前项目盘符 `project_drive`，再自动拼出同盘符的 `test` 数据目录。
 - 主要代码目录：`<项目根目录>\index_calcu_nonAgri`
 - 默认输出目录：`<项目根目录>\out_nonAgri`
 - 中间过程输出通常放在：`<项目根目录>\out_nonAgri\process`
-- GF-1 原始影像只从同盘符的 `<盘符>:\test\date\raw` 读取，不会复制到本项目目录。
-- 地块 shp 默认使用同盘符的 `<盘符>:\test\shp\huocheng_dk_260605.shp`；如果文件名或位置变化，请用 `NONAGRI_PARCEL_SHP` 指定实际文件。
+- GF-1 原始影像默认从项目当前盘符下的 `<当前盘符>:\test\date\raw` 读取，不会复制到本项目目录。例如项目当前在 `F:\nonAgri_calcu_Index`，就读取 `F:\test\date\raw`；换电脑后如果项目变成 `E:\nonAgri_calcu_Index`，就自动读取 `E:\test\date\raw`。
+- 地块 shp 默认使用项目当前盘符下的 `<当前盘符>:\test\shp\huocheng_dk_260605.shp`；如果文件名或位置变化，请用 `NONAGRI_PARCEL_SHP` 指定实际文件。
 - 宽表默认输出：`<项目根目录>\out_nonAgri\Dynamic_TimeSeries_WideTable_Mutation.csv`
 - 长表默认输出：`<项目根目录>\out_nonAgri\Dynamic_TimeSeries_LongTable.csv`
 - 张量默认输出：`<项目根目录>\out_nonAgri\Dynamic_TimeSeries_Tensor.npy`
 
-输入数据、输出目录、矢量文件位置等应通过 `project_config.py` 或环境变量控制。除非用户明确要求，不要把本机临时路径直接写死到多个脚本中。
+输入数据、输出目录、矢量文件位置等应通过 `project_config.py` 或环境变量控制。除非用户明确要求，不要把本机临时路径直接写死到多个脚本中。若某台电脑的数据没有放在同盘符的 `test` 目录下，应优先临时设置 `NONAGRI_TEST_ROOT`、`NONAGRI_RAW_DIR` 或 `NONAGRI_PARCEL_SHP`，而不是修改多个脚本里的路径。
 
 `build_csv.py` 和 `build_long_csv.py` 当前对新版、旧版 `project_config.py` 做了兼容：优先使用 `feature_wide_csv`、`feature_long_csv`、`feature_tensor_npy` 等集中配置；如果公司电脑上配置文件暂未同步，会自动回退到上面的默认输出文件。尽管如此，实际部署时仍应尽量同步最新版 `project_config.py`，避免不同脚本读到不一致的路径配置。
 

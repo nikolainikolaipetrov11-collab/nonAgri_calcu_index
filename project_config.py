@@ -2,8 +2,9 @@
 
 这个文件放在项目根目录，供特征计算、汇总、训练预测脚本统一读取路径。
 默认约定：
-1. GF-1 原始影像只从同盘符的 test/date/raw 读取，不复制到本项目目录。
-   例如项目在 E:/nonAgri_calcu_Index 时，默认读取 E:/test/date/raw。
+1. GF-1 原始影像只从项目所在盘符的 test/date/raw 读取，不复制到本项目目录。
+   例如移动硬盘当前识别为 E:/ 时，默认读取 E:/test/date/raw；
+   下次插到另一台电脑变成 F:/ 时，会自动改读 F:/test/date/raw。
 2. 中间结果默认写入 out_nonAgri/process。
 3. 样本训练和预测结果默认放在 data/sample 与 data/out。
 """
@@ -18,6 +19,14 @@ def _env_path(name: str, default: Path) -> Path:
     """读取路径类环境变量；未设置时使用默认路径。"""
     value = os.environ.get(name)
     return Path(value).expanduser().resolve() if value else default.resolve()
+
+
+def _same_drive_path(project_root: Path, *parts: str) -> Path:
+    """按项目当前盘符拼接路径，用于适配可移动硬盘盘符变化。"""
+    if project_root.drive:
+        return Path(project_root.drive + "\\").joinpath(*parts)
+    # 理论上 Windows 可移动硬盘都有盘符；这里兜底兼容无盘符路径。
+    return project_root.parent.joinpath(*parts)
 
 
 def _env_int(name: str, default: int) -> int:
@@ -36,10 +45,12 @@ class ProjectConfig:
 
     def __init__(self) -> None:
         self.project_root = Path(__file__).resolve().parent
+        self.project_drive = self.project_root.drive
 
         # 原始数据默认放在项目同一盘符的 test 目录下。
-        # 这样公司电脑项目在 E 盘时会自动读 E:/test，当前沙盒在 F 盘时会自动读 F:/test。
-        default_test_root = Path(f"{self.project_root.drive}/test")
+        # 这样可移动硬盘插到不同电脑后，只要保持 test/date/raw 目录结构不变，
+        # 脚本就会跟随当前盘符自动寻找原始影像和默认 shp 文件。
+        default_test_root = _same_drive_path(self.project_root, "test")
         self.test_root = _env_path("NONAGRI_TEST_ROOT", default_test_root)
 
         # 原始 GF-1 影像统一从 date_root/raw 读取。
@@ -194,6 +205,7 @@ class ProjectConfig:
     def summary_lines(self) -> list[str]:
         return [
             f"project_root = {self.project_root}",
+            f"project_drive = {self.project_drive or '(无盘符路径)'}",
             f"test_root = {self.test_root}",
             f"date_root = {self.date_root}",
             f"date_raw_dir = {self.date_raw_dir}",
