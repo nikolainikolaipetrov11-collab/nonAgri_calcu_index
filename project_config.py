@@ -56,6 +56,18 @@ class ProjectConfig:
             self.date_out_non_agri_dir / "process",
         )
 
+        # 人工导出的样本原始表放在项目 data/raw 中。Export_Output.csv 是宽表，
+        # 转换后的 Export_Output_LongFormat.csv 才给后续样本划分和模型训练使用。
+        self.raw_data_dir = _env_path("NONAGRI_RAW_DATA_DIR", self.project_root / "data" / "raw")
+        self.raw_export_wide_csv = _env_path(
+            "NONAGRI_RAW_EXPORT_CSV",
+            self.raw_data_dir / "Export_Output.csv",
+        )
+        self.raw_export_long_csv = _env_path(
+            "NONAGRI_RAW_EXPORT_LONG_CSV",
+            self.raw_data_dir / "Export_Output_LongFormat.csv",
+        )
+
         # 本次随机森林逐月标签训练使用的样本路径。
         self.sample_dir = _env_path("NONAGRI_SAMPLE_DIR", self.project_root / "data" / "sample")
         self.prediction_out_dir = _env_path("NONAGRI_PRED_OUT_DIR", self.project_root / "data" / "out")
@@ -134,6 +146,7 @@ class ProjectConfig:
         """创建脚本输出目录；不会创建或复制 raw 原始影像目录。"""
         self.date_out_non_agri_dir.mkdir(parents=True, exist_ok=True)
         self.date_process_dir.mkdir(parents=True, exist_ok=True)
+        self.raw_data_dir.mkdir(parents=True, exist_ok=True)
         self.prediction_out_dir.mkdir(parents=True, exist_ok=True)
         # 这些是脚本生成的派生结果；创建父目录即可，不会提前创建或覆盖文件。
         self.feature_long_csv.parent.mkdir(parents=True, exist_ok=True)
@@ -186,6 +199,8 @@ class ProjectConfig:
             f"date_raw_dir = {self.date_raw_dir}",
             f"date_process_dir = {self.date_process_dir}",
             f"date_out_non_agri_dir = {self.date_out_non_agri_dir}",
+            f"raw_export_wide_csv = {self.raw_export_wide_csv}",
+            f"raw_export_long_csv = {self.raw_export_long_csv}",
             f"sample_dir = {self.sample_dir}",
             f"prediction_out_dir = {self.prediction_out_dir}",
             f"train_long_csv = {self.train_long_csv}",

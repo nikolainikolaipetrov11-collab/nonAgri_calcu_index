@@ -46,6 +46,8 @@ LABEL_NAMES = {
 # 训练只使用 4-9 月。10 月通常接近收割、裸地或物候末期，容易把模型对生长季中期的判断带偏。
 TRAIN_MONTHS = [4, 5, 6, 7, 8, 9]
 NON_FEATURE_COLUMNS = {
+    "FID",
+    "OBJECTID",
     ID_COL,
     LABEL_COL,
     ORIGINAL_CONF_COL,
@@ -78,7 +80,7 @@ def get_feature_columns(train_df: pd.DataFrame, test_df: pd.DataFrame) -> list[s
     """选择训练特征列。
 
     这里有意排除 parcel_id、label、conf：
-    - parcel_id 只是地块编号，不是遥感特征；
+    - parcel_id/FID/OBJECTID 只是编号，不是遥感特征；
     - label/conf 是原有标注和置信度，放进模型会造成答案泄漏；
     - month 会保留为特征，因为 4-9 月作物物候差异明显，同样的 NDVI 在不同月份含义可能不同；
     其余训练集和测试集共有的数值列，会作为光学指数/纹理特征进入模型。
@@ -121,6 +123,17 @@ def filter_training_months(train_df: pd.DataFrame) -> pd.DataFrame:
     if filtered.empty:
         raise ValueError("按 4-9 月过滤后训练集为空，请检查训练 CSV 的 month 字段。")
     return filtered
+
+
+def get_stratify_labels(y: pd.Series) -> pd.Series | None:
+    """样本足够时按类别分层抽验证集；极少数类别不足 2 条时退回普通随机切分。"""
+    label_counts = y.value_counts()
+    if len(label_counts) < 2:
+        raise ValueError("训练集只包含 1 个类别，随机森林无法学习四分类边界，请检查 label/conf 阈值。")
+    if label_counts.min() < 2:
+        print("[提示] 至少有一个类别样本少于 2 条，holdout 验证改用普通随机切分。")
+        return None
+    return y
 
 
 def entropy(proba: np.ndarray) -> np.ndarray:
@@ -248,8 +261,13 @@ def main() -> None:
 
     validate_required_columns(train_df, "训练集", require_label=True)
     validate_required_columns(test_df, "测试集", require_label=False)
+    if test_df.empty:
+        raise ValueError("测试集为空，没有低置信度样本可预测；请检查 step2 的 conf_threshold。")
+
     train_df = clean_training_rows(train_df)
     train_df = filter_training_months(train_df)
+    if train_df.empty:
+        raise ValueError("训练集为空，没有可用于训练的高置信度样本；请检查 step2 的 conf_threshold。")
 
     features = get_feature_columns(train_df, test_df)
     print(f"[特征] 共使用 {len(features)} 个特征：{', '.join(features)}")
@@ -261,13 +279,14 @@ def main() -> None:
 
     x = train_df[features]
     y = train_df[LABEL_COL]
+    stratify_labels = get_stratify_labels(y)
 
     x_train, x_val, y_train, y_val = train_test_split(
         x,
         y,
         test_size=0.2,
         random_state=CONFIG.get("model", "random_state"),
-        stratify=y,
+        stratify=stratify_labels,
     )
 
     print("[训练] 随机森林 holdout 训练与验证 ...")
