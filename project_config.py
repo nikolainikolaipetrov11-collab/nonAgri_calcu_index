@@ -1,12 +1,7 @@
 """非农化指数计算项目的统一路径与运行参数配置。
 
-这个文件放在项目根目录，供特征计算、汇总、训练预测脚本统一读取路径。
-默认约定：
-1. GF-1 原始影像只从项目所在盘符的 test/date/raw 读取，不复制到本项目目录。
-   例如移动硬盘当前识别为 E:/ 时，默认读取 E:/test/date/raw；
-   下次插到另一台电脑变成 F:/ 时，会自动改读 F:/test/date/raw。
-2. 中间结果默认写入 out_nonAgri/process。
-3. 样本训练和预测结果默认放在 data/sample 与 data/out。
+这个文件放在项目根目录，供特征计算、样本划分、模型训练和迭代自训练脚本统一读取路径。
+项目部署在移动硬盘上，盘符可能变化，所以默认路径都按当前 project_config.py 所在盘符自动推导。
 """
 from __future__ import annotations
 
@@ -22,15 +17,14 @@ def _env_path(name: str, default: Path) -> Path:
 
 
 def _same_drive_path(project_root: Path, *parts: str) -> Path:
-    """按项目当前盘符拼接路径，用于适配可移动硬盘盘符变化。"""
+    """按项目当前盘符拼接路径，用于适配移动硬盘盘符变化。"""
     if project_root.drive:
         return Path(project_root.drive + "\\").joinpath(*parts)
-    # 理论上 Windows 可移动硬盘都有盘符；这里兜底兼容无盘符路径。
     return project_root.parent.joinpath(*parts)
 
 
 def _env_int(name: str, default: int) -> int:
-    """读取整数类环境变量；填写错误时回退到默认值，避免脚本直接崩溃。"""
+    """读取整数环境变量；填写错误时回退到默认值。"""
     value = os.environ.get(name)
     if not value:
         return default
@@ -40,6 +34,29 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_float(name: str, default: float) -> float:
+    """读取小数环境变量；填写错误时回退到默认值。"""
+    value = os.environ.get(name)
+    if not value:
+        return default
+    try:
+        return float(value)
+    except ValueError:
+        return default
+
+
+def _env_float_list(name: str, default: list[float]) -> list[float]:
+    """读取逗号分隔的小数列表，用于统一配置多轮阈值。"""
+    value = os.environ.get(name)
+    if not value:
+        return default
+    try:
+        parsed = [float(item.strip()) for item in value.split(",") if item.strip()]
+    except ValueError:
+        return default
+    return parsed or default
+
+
 class ProjectConfig:
     """集中管理本项目脚本需要使用的路径和处理参数。"""
 
@@ -47,17 +64,11 @@ class ProjectConfig:
         self.project_root = Path(__file__).resolve().parent
         self.project_drive = self.project_root.drive
 
-        # 原始数据默认放在项目同一盘符的 test 目录下。
-        # 这样可移动硬盘插到不同电脑后，只要保持 test/date/raw 目录结构不变，
-        # 脚本就会跟随当前盘符自动寻找原始影像和默认 shp 文件。
         default_test_root = _same_drive_path(self.project_root, "test")
         self.test_root = _env_path("NONAGRI_TEST_ROOT", default_test_root)
-
-        # 原始 GF-1 影像统一从 date_root/raw 读取。
         self.date_root = _env_path("NONAGRI_DATE_ROOT", self.test_root / "date")
         self.date_raw_dir = _env_path("NONAGRI_RAW_DIR", self.date_root / "raw")
 
-        # 派生数据写回当前项目目录，避免污染原始影像目录。
         self.date_out_non_agri_dir = _env_path(
             "NONAGRI_OUT_DIR",
             self.project_root / "out_nonAgri",
@@ -67,8 +78,6 @@ class ProjectConfig:
             self.date_out_non_agri_dir / "process",
         )
 
-        # 人工导出的样本原始表放在项目 data/raw 中。Export_Output.csv 是宽表，
-        # 转换后的 Export_Output_LongFormat.csv 才给后续样本划分和模型训练使用。
         self.raw_data_dir = _env_path("NONAGRI_RAW_DATA_DIR", self.project_root / "data" / "raw")
         self.raw_export_wide_csv = _env_path(
             "NONAGRI_RAW_EXPORT_CSV",
@@ -79,7 +88,6 @@ class ProjectConfig:
             self.raw_data_dir / "Export_Output_LongFormat.csv",
         )
 
-        # 本次随机森林逐月标签训练使用的样本路径。
         self.sample_dir = _env_path("NONAGRI_SAMPLE_DIR", self.project_root / "data" / "sample")
         self.prediction_out_dir = _env_path("NONAGRI_PRED_OUT_DIR", self.project_root / "data" / "out")
         self.train_long_csv = _env_path(
@@ -94,7 +102,20 @@ class ProjectConfig:
             "NONAGRI_TEST_PRED_CSV",
             self.prediction_out_dir / "Test_LongFormat_LowConf_pred.csv",
         )
-        # 特征合成结果仍放在 out_nonAgri，和逐月光学/纹理 CSV、宽表结果放在一起，便于检查。
+
+        self.threshold_result_csv = _env_path(
+            "NONAGRI_THRESHOLD_RESULT_CSV",
+            self.raw_data_dir / "阈值分割结果.csv",
+        )
+        self.gold_sample_csv = _env_path(
+            "NONAGRI_GOLD_SAMPLE_CSV",
+            self.sample_dir / "Gold_Samples.csv",
+        )
+        self.iter_selftrain_dir = _env_path(
+            "NONAGRI_ITER_SELFTRAIN_DIR",
+            self.prediction_out_dir / "iter_selftrain",
+        )
+
         self.feature_long_csv = _env_path(
             "NONAGRI_FEATURE_LONG_CSV",
             self.date_out_non_agri_dir / "Dynamic_TimeSeries_LongTable.csv",
@@ -117,16 +138,31 @@ class ProjectConfig:
                 "chunk_size": _env_int("NONAGRI_CHUNK_SIZE", 1024),
                 "mosaic_chunk_size": _env_int("NONAGRI_MOSAIC_CHUNK_SIZE", 4096),
                 "max_workers": _env_int("NONAGRI_MAX_WORKERS", default_workers),
-                # 4-10 月一共 7 个月，后续序列平滑会按这个长度组织结果。
                 "full_months": [4, 5, 6, 7, 8, 9, 10],
             },
             "model": {
                 "random_state": _env_int("NONAGRI_RANDOM_STATE", 42),
                 "n_estimators": _env_int("NONAGRI_RF_TREES", 300),
                 "min_samples_leaf": _env_int("NONAGRI_RF_MIN_LEAF", 2),
-                # 高置信预测不是把概率硬调高，而是筛选“最高概率高、且第一第二类别差距大”的结果。
-                "high_confidence_threshold": float(os.environ.get("NONAGRI_HIGH_CONF_THRESHOLD", "0.80")),
-                "high_confidence_margin": float(os.environ.get("NONAGRI_HIGH_CONF_MARGIN", "0.30")),
+                "high_confidence_threshold": _env_float("NONAGRI_HIGH_CONF_THRESHOLD", 0.80),
+                "high_confidence_margin": _env_float("NONAGRI_HIGH_CONF_MARGIN", 0.30),
+            },
+            "self_training": {
+                # 初始阈值
+                "init_conf": _env_float("NONAGRI_ST_INIT_CONF", 0.95),
+                # 迭代阈值
+                "iter_confs": _env_float_list("NONAGRI_ST_ITER_CONFS", [0.90, 0.85, 0.80]),
+                # 自选样本阈值分割置信度门槛
+                "model_conf": _env_float("NONAGRI_ST_MODEL_CONF", 0.75),
+                # 最大似然概率差
+                "model_margin": _env_float("NONAGRI_ST_MODEL_MARGIN", 0.20),
+                "gold_weight": _env_float("NONAGRI_ST_GOLD_WEIGHT", 3.0),
+                "rule_weight": _env_float("NONAGRI_ST_RULE_WEIGHT", 1.0),
+                # 伪样本权重分布
+                "pseudo_weights": _env_float_list("NONAGRI_ST_PSEUDO_WEIGHTS", [0.80, 0.50, 0.30]),
+                "balance_min_per_class": _env_int("NONAGRI_ST_BAL_MIN_PER_CLASS", 300),
+                "balance_majority_ratio": _env_int("NONAGRI_ST_BAL_MAJORITY_RATIO", 8),
+                "balance_max_per_group": _env_int("NONAGRI_ST_BAL_MAX_PER_GROUP", 3000),
             },
         }
 
@@ -146,20 +182,19 @@ class ProjectConfig:
         for candidate in candidates:
             if candidate.exists():
                 return candidate.resolve()
-
-        # 找不到时返回项目固定的 shp 名称位置，校验函数会给出明确错误说明。
         return candidates[0].resolve()
 
     def get(self, section: str, key: str) -> Any:
         return self._settings[section][key]
 
     def ensure_runtime_dirs(self) -> None:
-        """创建脚本输出目录；不会创建或复制 raw 原始影像目录。"""
+        """创建脚本输出目录，不会复制或改动原始影像数据。"""
         self.date_out_non_agri_dir.mkdir(parents=True, exist_ok=True)
         self.date_process_dir.mkdir(parents=True, exist_ok=True)
         self.raw_data_dir.mkdir(parents=True, exist_ok=True)
+        self.sample_dir.mkdir(parents=True, exist_ok=True)
         self.prediction_out_dir.mkdir(parents=True, exist_ok=True)
-        # 这些是脚本生成的派生结果；创建父目录即可，不会提前创建或覆盖文件。
+        self.iter_selftrain_dir.mkdir(parents=True, exist_ok=True)
         self.feature_long_csv.parent.mkdir(parents=True, exist_ok=True)
         self.feature_wide_csv.parent.mkdir(parents=True, exist_ok=True)
         self.feature_tensor_npy.parent.mkdir(parents=True, exist_ok=True)
@@ -182,6 +217,13 @@ class ProjectConfig:
             errors.append(f"训练集 CSV 不存在：{self.train_long_csv}")
         if not self.test_long_csv.exists():
             errors.append(f"测试集 CSV 不存在：{self.test_long_csv}")
+        return errors
+
+    def validate_for_self_training(self) -> list[str]:
+        """检查迭代自训练所需的阈值分割结果是否存在。"""
+        errors: list[str] = []
+        if not self.threshold_result_csv.exists():
+            errors.append(f"阈值分割结果 CSV 不存在：{self.threshold_result_csv}")
         return errors
 
     def _validate_common_inputs(self) -> list[str]:
@@ -218,6 +260,9 @@ class ProjectConfig:
             f"train_long_csv = {self.train_long_csv}",
             f"test_long_csv = {self.test_long_csv}",
             f"test_prediction_csv = {self.test_prediction_csv}",
+            f"threshold_result_csv = {self.threshold_result_csv}",
+            f"gold_sample_csv = {self.gold_sample_csv}",
+            f"iter_selftrain_dir = {self.iter_selftrain_dir}",
             f"feature_long_csv = {self.feature_long_csv}",
             f"feature_wide_csv = {self.feature_wide_csv}",
             f"feature_tensor_npy = {self.feature_tensor_npy}",
