@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import pickle
+import re
 import sys
 from pathlib import Path
 
@@ -322,8 +323,25 @@ def save_csv(df: pd.DataFrame, path: Path) -> None:
     print(f"[输出] {path} ({len(df)} 行)")
 
 
-def save_artifacts(model: Pipeline, features: list[str], metrics: dict) -> None:
-    out_dir = CONFIG.iter_selftrain_dir
+def next_run_dir(base_dir: Path) -> tuple[int, Path]:
+    """Create a new numbered run directory without touching previous outputs."""
+    base_dir.mkdir(parents=True, exist_ok=True)
+    pattern = re.compile(r"^run_(\d{3})$")
+    existing_ids: list[int] = []
+    for child in base_dir.iterdir():
+        if not child.is_dir():
+            continue
+        match = pattern.match(child.name)
+        if match:
+            existing_ids.append(int(match.group(1)))
+
+    run_id = (max(existing_ids) + 1) if existing_ids else 1
+    run_dir = base_dir / f"run_{run_id:03d}"
+    run_dir.mkdir(parents=False, exist_ok=False)
+    return run_id, run_dir
+
+
+def save_artifacts(model: Pipeline, features: list[str], metrics: dict, out_dir: Path) -> None:
     with (out_dir / "iter_model.pkl").open("wb") as f:
         pickle.dump({"model": model, "features": features, "label_names": LABEL_NAMES}, f)
     (out_dir / "iter_features.txt").write_text("\n".join(features), encoding="utf-8")
@@ -355,7 +373,10 @@ def main() -> None:
         raise FileNotFoundError(CONFIG.format_errors("迭代自训练输入不完整：", errors))
 
     CONFIG.ensure_runtime_dirs()
+    run_id, run_dir = next_run_dir(CONFIG.iter_selftrain_dir)
     cfg = CONFIG._settings["self_training"]
+    print(f"[版本] 本次运行编号：run_{run_id:03d}")
+    print(f"[输出] 本次结果目录：{run_dir}")
     print(f"[读取] 阈值分割结果：{CONFIG.threshold_result_csv}")
     source = clean_source(read_csv(CONFIG.threshold_result_csv))
     features = feature_columns(source)
@@ -378,6 +399,8 @@ def main() -> None:
         "features": features,
         "gold_rows": int(len(gold)),
         "train_months": TRAIN_MONTHS,
+        "run_id": run_id,
+        "run_dir": str(run_dir),
         "iterations": [],
     }
 
@@ -409,12 +432,12 @@ def main() -> None:
             accepted = append_pseudo_labels(pred_candidate, round_no, pseudo_weight)
             if not pred_candidate.empty:
                 need_check = pred_candidate.loc[~pred_candidate["row_key"].isin(accepted.get("row_key", []))].copy()
-                save_csv(need_check, CONFIG.iter_selftrain_dir / f"iter{round_no}_review.csv")
+                save_csv(need_check, run_dir / f"iter{round_no}_review.csv")
 
         if not accepted.empty:
             train_pool = pd.concat([train_pool, accepted], ignore_index=True)
-        save_csv(accepted, CONFIG.iter_selftrain_dir / f"iter{round_no}_accepted.csv")
-        save_csv(train_pool, CONFIG.iter_selftrain_dir / f"iter{round_no}_train.csv")
+        save_csv(accepted, run_dir / f"iter{round_no}_accepted.csv")
+        save_csv(train_pool, run_dir / f"iter{round_no}_train.csv")
 
         metrics["iterations"].append(
             {
@@ -435,18 +458,19 @@ def main() -> None:
     final_pred = predict_with_meta(final_model, source, features)
     final_pred = mark_final_check(final_pred, set(train_pool["row_key"].tolist()))
 
-    save_csv(train_pool, CONFIG.iter_selftrain_dir / "iter_final_train.csv")
-    save_csv(final_balanced, CONFIG.iter_selftrain_dir / "iter_final_balanced.csv")
-    save_csv(final_pred, CONFIG.iter_selftrain_dir / "iter_final_pred.csv")
-    save_csv(final_pred.loc[final_pred["need_chk"]].copy(), CONFIG.iter_selftrain_dir / "iter_need_check.csv")
+    save_csv(train_pool, run_dir / "iter_final_train.csv")
+    save_csv(final_balanced, run_dir / "iter_final_balanced.csv")
+    save_csv(final_pred, run_dir / "iter_final_pred.csv")
+    save_csv(final_pred.loc[final_pred["need_chk"]].copy(), run_dir / "iter_need_check.csv")
 
     metrics["final_train_rows"] = int(len(train_pool))
     metrics["final_train_distribution"] = source_distribution(train_pool)
     metrics["final_balanced_rows"] = int(len(final_balanced))
     metrics["final_balanced_distribution"] = source_distribution(final_balanced)
     metrics["need_check_rows"] = int(final_pred["need_chk"].sum())
-    save_artifacts(final_model, features, metrics)
-    print(f"[完成] 迭代自训练结果目录：{CONFIG.iter_selftrain_dir}")
+    save_artifacts(final_model, features, metrics, run_dir)
+    (CONFIG.iter_selftrain_dir / "latest_run.txt").write_text(run_dir.name, encoding="utf-8")
+    print(f"[完成] 迭代自训练结果目录：{run_dir}")
 
 
 if __name__ == "__main__":

@@ -140,6 +140,58 @@ smooth_seq = 0002222
 
 人工核查结果应尽量回流训练集，用于继续优化随机森林、XGBoost 或后续模型。不要把人工核查只当作最终展示字段，它也是改进模型的重要数据来源。
 
+### 黄金样本库与迭代自训练
+
+当前四分类样本存在明显类别不均衡，尤其建筑 `1`、水体 `2` 样本较少。现阶段主流程使用 `03_iter_self_training.py` 进行“阈值分割结果 + 伪标签迭代 + 黄金样本库”的受控自训练，`02_train_rf.py` 保留为旧版单次训练或对照实验脚本，默认不作为主流程。
+
+黄金样本库固定为 `data\sample\Gold_Samples.csv`，用于存放人工核查确认的真实样本。表头必须保持简单，人工只需要填写：
+
+```csv
+parcel_id,month,label
+```
+
+例如：
+
+```csv
+12345,7,1
+```
+
+表示地块 `12345` 在 7 月人工确认属于建筑。黄金样本不受阈值分割 `conf`、模型预测概率或伪标签接收阈值限制。脚本会自动按 `parcel_id + month` 从 `data\raw\阈值分割结果.csv` 补齐遥感特征，并赋予高权重。后续如果人工表中已经带有特征列，也应优先保留人工表中的特征值，缺失部分再从阈值分割结果中补齐。
+
+迭代自训练的默认流程为：
+
+1. 从 `conf >= 0.95` 的阈值分割结果启动初始训练集。
+2. 依次处理 `0.90 <= conf < 0.95`、`0.85 <= conf < 0.90`、`0.80 <= conf < 0.85` 的候选样本。
+3. 只有当 `src_lbl == pred_lbl`、`mdl_conf` 达到模型置信度阈值、`p_margin` 达到第一第二类别概率差阈值时，候选样本才能作为伪标签加入训练池。
+4. 每轮训练前必须按 `month + label` 做均衡采样，多数类 `0/3` 下采样，少数类 `1/2` 可重复采样；黄金样本应始终保留。
+5. 每轮输出的 `iter*_accepted.csv` 是该轮自动接收的伪标签样本，`iter*_review.csv` 是该轮未接收、可供观察或核查的样本。
+6. 最终优先查看 `iter_need_check.csv`，人工核查后把确认结果追加到 `Gold_Samples.csv`，再重新运行 `03_iter_self_training.py`，形成“自动迭代 -> 人工补黄金样本 -> 再迭代”的循环。
+
+关键字段含义：
+
+- `src_lbl`：原始阈值分割标签。
+- `src_conf`：原始阈值分割置信度。
+- `pred_lbl`：模型预测标签。
+- `mdl_conf`：模型对 `pred_lbl` 的概率。
+- `snd_lbl` / `snd_prob`：模型第二可能类别及其概率。
+- `p_margin`：`mdl_conf - snd_prob`，越大表示第一类别优势越明显。
+- `p0_veg`、`p1_bld`、`p2_wat`、`p3_soil`：四类预测概率。
+- `lab_src`：训练标签来源，`rule` 为初始高置信规则样本，`pseudo` 为迭代伪标签，`gold` 为人工黄金样本。
+- `smp_wgt`：训练权重，黄金样本应高于规则样本和伪标签样本。
+- `pse_iter`：样本加入训练池的轮次，`0` 为初始规则样本，`1/2/3` 为迭代轮次，`-1` 为黄金样本。
+- `need_chk`：是否建议人工核查。
+- `chk_rsn`：核查原因，`conflict` 表示阈值标签和模型预测冲突，`lowmdl` 表示模型不够确定，`unused` 表示未进入训练池，`ok` 表示暂不优先核查。
+
+所有自训练阈值和权重必须集中从 `project_config.py` 读取，并允许通过环境变量临时调整。常用配置包括：
+
+```powershell
+$env:NONAGRI_ST_INIT_CONF="0.95"
+$env:NONAGRI_ST_ITER_CONFS="0.90,0.85,0.80"
+$env:NONAGRI_ST_MODEL_CONF="0.75"
+$env:NONAGRI_ST_MODEL_MARGIN="0.20"
+$env:NONAGRI_ST_GOLD_WEIGHT="3.0"
+```
+
 ## 项目文件与运行命令
 
 主要代码位于 `index_calcu_nonAgri` 目录，统一路径配置位于根目录的 `project_config.py`。修改输入、输出、并行进程数、分块大小等路径或参数时，应优先复用 `project_config.py`，不要在多个脚本中重复硬编码路径。
@@ -150,7 +202,34 @@ smooth_seq = 0002222
 2. `index_calcu_nonAgri\extract_texture_nonAgri.py`：提取纹理相关指标。
 3. `index_calcu_nonAgri\build_csv.py`：汇总前面步骤结果，生成时序宽表 CSV 和 3D 张量 NPY。
 4. `index_calcu_nonAgri\build_long_csv.py`：汇总前面步骤结果，生成逐地块、逐月份的长表 CSV。
-5. `02_train_rf.py`：如涉及随机森林训练或预测，应注意保留月度概率、原始标签和后处理所需字段。
+5. `03_iter_self_training.py`：当前主线训练脚本，读取 `data\raw\阈值分割结果.csv` 和 `data\sample\Gold_Samples.csv`，进行迭代自训练、均衡采样、全量预测和人工核查样本输出。
+6. `02_train_rf.py`：旧版单次随机森林训练脚本，主要用于对照实验或兼容旧流程；如继续使用，仍应保留月度概率、原始标签和后处理所需字段。
+
+当前推荐的模型迭代流程：
+
+```powershell
+python 03_iter_self_training.py
+```
+
+运行后结果会自动写入版本目录，目录从 `run_001` 开始递增，例如：
+
+```text
+data\out\iter_selftrain\run_001
+data\out\iter_selftrain\run_002
+data\out\iter_selftrain\run_003
+```
+
+每次新增黄金样本后重新运行 `03_iter_self_training.py`，应保留旧版本目录，用于对比人工样本回流前后的模型变化。`data\out\iter_selftrain\latest_run.txt` 会记录最近一次运行的版本目录名。
+
+运行后重点查看当前版本目录中的文件：
+
+- `iter_final_pred.csv`：最终全量预测结果。
+- `iter_need_check.csv`：优先人工核查清单。
+- `iter_final_train.csv`：最终训练池。
+- `iter_final_balanced.csv`：最终实际喂给模型训练的均衡样本。
+- `iter_metrics.json`：每轮接收数量、训练分布和均衡分布统计。
+
+人工核查时优先筛选 `iter_need_check.csv` 中 `chk_rsn = conflict`，且 `src_lbl` 或 `pred_lbl` 为 `1/2` 的样本。核查确认后，只把 `parcel_id,month,label` 追加到 `data\sample\Gold_Samples.csv`，再运行 `03_iter_self_training.py`。
 
 请在当前移动固态硬盘中的项目根目录下运行。真实使用中，这块硬盘插到不同电脑后盘符可能变成 `E:`、`F:` 或其他盘符，因此不要把运行命令或代码路径写死为某一个固定盘符。先进入当前实际盘符下的项目目录，例如 `<当前盘符>:\nonAgri_calcu_Index`：
 
@@ -233,7 +312,7 @@ Remove-Item "C:\path\to\file.txt"
 可使用的基础检查命令：
 
 ```powershell
-python -m py_compile project_config.py index_calcu_nonAgri\fenqutongji_nonAgri.py index_calcu_nonAgri\extract_texture_nonAgri.py index_calcu_nonAgri\build_csv.py 02_train_rf.py
+python -m py_compile project_config.py 03_iter_self_training.py 02_train_rf.py index_calcu_nonAgri\fenqutongji_nonAgri.py index_calcu_nonAgri\extract_texture_nonAgri.py index_calcu_nonAgri\build_csv.py
 python -m py_compile index_calcu_nonAgri\build_long_csv.py
 ```
 
