@@ -126,6 +126,19 @@ smooth_seq = 0002222
 
 例如，原始含义 `NDVI_mean` 写入表格时应缩写为 `NDV_mn`；原始含义 `GLCM_Contrast` 应缩写为 `GLCcon`。如果缩写后仍可能与已有字段重名，应优先调整月份、类别或统计量后缀，而不是改变上表中固定缩写的含义。
 
+修正版指数流程还会输出下列质量元数据，它们用于降权和人工核查，不计入固定的 38 维业务特征：
+
+- `px_total`：完整地块估算像元数。
+- `px_cover`：当月实际覆盖的有效像元数。
+- `cov_ratio`：地块影像覆盖率。
+- `idx_valid`：NDVI、EVI、GCVI、SAVI、NDWI 核心指数平均有效率。
+- `tex_n`：纹理有效像元数。
+- `tex_valid`：三个纹理特征的有效比例。
+- `q_score`：综合质量分，范围 0-1。
+- `qa_flag`：质量位标记；`1` 为低覆盖、`2` 为低指数有效率、`4` 为像元过少、`8` 为处理异常、`16` 为整月或整行缺失。多个问题同时存在时数值相加。
+
+CSV 应保留缺失特征为 NaN。只有构建不能包含 NaN 的 NPY 张量或模型输入副本时，才允许按同月份、同特征中位数补值；同时必须保留 `qa_flag`、`q_score` 或独立质量矩阵，不能再次把缺失静默当成真实 0。
+
 ## 人工核查与训练回流
 
 以下地块应进入人工核查：
@@ -200,8 +213,8 @@ $env:NONAGRI_ST_GOLD_WEIGHT="3.0"
 
 1. `index_calcu_nonAgri\fenqutongji_nonAgri.py`：读取 GF-1 原始影像，进行分区统计、指数计算和中间结果输出。
 2. `index_calcu_nonAgri\extract_texture_nonAgri.py`：提取纹理相关指标。
-3. `index_calcu_nonAgri\build_csv.py`：汇总前面步骤结果，生成时序宽表 CSV 和 3D 张量 NPY。
-4. `index_calcu_nonAgri\build_long_csv.py`：汇总前面步骤结果，生成逐地块、逐月份的长表 CSV。
+3. `index_calcu_nonAgri\build_csv.py`：汇总前面步骤结果，生成时序宽表 CSV、固定 38 维 3D 张量 NPY、质量矩阵 NPY 和字段版本清单。
+4. `index_calcu_nonAgri\build_long_csv.py`：汇总前面步骤结果，生成逐地块、逐月份的长表 CSV；月份字段统一为 `month`，缺失特征保留 NaN。
 5. `03_iter_self_training.py`：当前主线训练脚本，读取 `data\raw\阈值分割结果.csv` 和 `data\sample\Gold_Samples.csv`，进行迭代自训练、均衡采样、全量预测和人工核查样本输出。
 6. `02_train_rf.py`：旧版单次随机森林训练脚本，主要用于对照实验或兼容旧流程；如继续使用，仍应保留月度概率、原始标签和后处理所需字段。
 
@@ -253,17 +266,20 @@ $env:NONAGRI_PARCEL_SHP="E:\test\shp\huocheng_dk_260605.shp"
 - 项目根目录：默认使用当前 `project_config.py` 所在目录，例如 `<当前盘符>:\nonAgri_calcu_Index`。
 - `project_config.py` 会读取自身所在目录，得到当前项目盘符 `project_drive`，再自动拼出同盘符的 `test` 数据目录。
 - 主要代码目录：`<项目根目录>\index_calcu_nonAgri`
-- 默认输出目录：`<项目根目录>\out_nonAgri`
-- 中间过程输出通常放在：`<项目根目录>\out_nonAgri\process`
+- 默认输出根目录：`<项目根目录>\out_nonAgri`
+- 修正版特征默认输出目录：`<项目根目录>\out_nonAgri\v2_corrected`。旧版 `out_nonAgri` 根目录中的结果保留用于对照，不覆盖、不批量删除。
+- 修正版中间过程输出通常放在：`<项目根目录>\out_nonAgri\v2_corrected\process`
 - GF-1 原始影像默认从项目当前盘符下的 `<当前盘符>:\test\date\raw` 读取，不会复制到本项目目录。例如项目当前在 `F:\nonAgri_calcu_Index`，就读取 `F:\test\date\raw`；换电脑后如果项目变成 `E:\nonAgri_calcu_Index`，就自动读取 `E:\test\date\raw`。
 - 地块 shp 默认使用项目当前盘符下的 `<当前盘符>:\test\shp\huocheng_dk_260605.shp`；如果文件名或位置变化，请用 `NONAGRI_PARCEL_SHP` 指定实际文件。
-- 宽表默认输出：`<项目根目录>\out_nonAgri\Dynamic_TimeSeries_WideTable_Mutation.csv`
-- 长表默认输出：`<项目根目录>\out_nonAgri\Dynamic_TimeSeries_LongTable.csv`
-- 张量默认输出：`<项目根目录>\out_nonAgri\Dynamic_TimeSeries_Tensor.npy`
+- 宽表默认输出：`<项目根目录>\out_nonAgri\v2_corrected\Dynamic_TimeSeries_WideTable_Mutation.csv`
+- 长表默认输出：`<项目根目录>\out_nonAgri\v2_corrected\Dynamic_TimeSeries_LongTable.csv`
+- 张量默认输出：`<项目根目录>\out_nonAgri\v2_corrected\Dynamic_TimeSeries_Tensor.npy`
+- 地块-月份质量矩阵默认输出：`<项目根目录>\out_nonAgri\v2_corrected\Dynamic_TimeSeries_Quality.npy`
+- 特征版本与字段清单默认输出：`<项目根目录>\out_nonAgri\v2_corrected\feature_manifest.json`
 
 输入数据、输出目录、矢量文件位置等应通过 `project_config.py` 或环境变量控制。除非用户明确要求，不要把本机临时路径直接写死到多个脚本中。若某台电脑的数据没有放在同盘符的 `test` 目录下，应优先临时设置 `NONAGRI_TEST_ROOT`、`NONAGRI_RAW_DIR` 或 `NONAGRI_PARCEL_SHP`，而不是修改多个脚本里的路径。
 
-`build_csv.py` 和 `build_long_csv.py` 当前对新版、旧版 `project_config.py` 做了兼容：优先使用 `feature_wide_csv`、`feature_long_csv`、`feature_tensor_npy` 等集中配置；如果公司电脑上配置文件暂未同步，会自动回退到上面的默认输出文件。尽管如此，实际部署时仍应尽量同步最新版 `project_config.py`，避免不同脚本读到不一致的路径配置。
+`build_csv.py` 和 `build_long_csv.py` 优先使用 `feature_wide_csv`、`feature_long_csv`、`feature_tensor_npy`、`feature_quality_npy` 等集中配置。可用 `NONAGRI_FEATURE_DIR` 临时指定修正版特征目录。实际部署时应同步最新版 `project_config.py`，避免不同脚本读到不一致的路径配置。
 
 ## 代码修改原则
 
@@ -312,7 +328,7 @@ Remove-Item "C:\path\to\file.txt"
 可使用的基础检查命令：
 
 ```powershell
-python -m py_compile project_config.py 03_iter_self_training.py 02_train_rf.py index_calcu_nonAgri\fenqutongji_nonAgri.py index_calcu_nonAgri\extract_texture_nonAgri.py index_calcu_nonAgri\build_csv.py
+python -m py_compile project_config.py 03_iter_self_training.py 02_train_rf.py index_calcu_nonAgri\feature_schema.py index_calcu_nonAgri\fenqutongji_nonAgri.py index_calcu_nonAgri\extract_texture_nonAgri.py index_calcu_nonAgri\build_csv.py
 python -m py_compile index_calcu_nonAgri\build_long_csv.py
 ```
 

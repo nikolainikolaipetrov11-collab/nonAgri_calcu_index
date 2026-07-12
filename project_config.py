@@ -45,6 +45,31 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+def _env_optional_float(name: str, default: float | None) -> float | None:
+    """读取可为空的小数；设置为 none/null 时表示不额外指定 NoData。"""
+    value = os.environ.get(name)
+    if not value:
+        return default
+    if value.strip().lower() in {"none", "null", "nan"}:
+        return None
+    try:
+        return float(value)
+    except ValueError:
+        return default
+
+
+def _env_int_list(name: str, default: list[int]) -> list[int]:
+    """读取逗号分隔的整数列表，例如纹理计算距离 1,2。"""
+    value = os.environ.get(name)
+    if not value:
+        return default
+    try:
+        parsed = [int(item.strip()) for item in value.split(",") if item.strip()]
+    except ValueError:
+        return default
+    return [item for item in parsed if item > 0] or default
+
+
 def _env_float_list(name: str, default: list[float]) -> list[float]:
     """读取逗号分隔的小数列表，用于统一配置多轮阈值。"""
     value = os.environ.get(name)
@@ -73,9 +98,14 @@ class ProjectConfig:
             "NONAGRI_OUT_DIR",
             self.project_root / "out_nonAgri",
         )
+        # 修正版默认写入独立目录，保留旧版大文件用于对照，也避免误覆盖历史结果。
+        self.feature_calc_dir = _env_path(
+            "NONAGRI_FEATURE_DIR",
+            self.date_out_non_agri_dir / "v2_corrected",
+        )
         self.date_process_dir = _env_path(
             "NONAGRI_PROCESS_DIR",
-            self.date_out_non_agri_dir / "process",
+            self.feature_calc_dir / "process",
         )
 
         self.raw_data_dir = _env_path("NONAGRI_RAW_DATA_DIR", self.project_root / "data" / "raw")
@@ -118,15 +148,23 @@ class ProjectConfig:
 
         self.feature_long_csv = _env_path(
             "NONAGRI_FEATURE_LONG_CSV",
-            self.date_out_non_agri_dir / "Dynamic_TimeSeries_LongTable.csv",
+            self.feature_calc_dir / "Dynamic_TimeSeries_LongTable.csv",
         )
         self.feature_wide_csv = _env_path(
             "NONAGRI_FEATURE_WIDE_CSV",
-            self.date_out_non_agri_dir / "Dynamic_TimeSeries_WideTable_Mutation.csv",
+            self.feature_calc_dir / "Dynamic_TimeSeries_WideTable_Mutation.csv",
         )
         self.feature_tensor_npy = _env_path(
             "NONAGRI_FEATURE_TENSOR_NPY",
-            self.date_out_non_agri_dir / "Dynamic_TimeSeries_Tensor.npy",
+            self.feature_calc_dir / "Dynamic_TimeSeries_Tensor.npy",
+        )
+        self.feature_quality_npy = _env_path(
+            "NONAGRI_FEATURE_QUALITY_NPY",
+            self.feature_calc_dir / "Dynamic_TimeSeries_Quality.npy",
+        )
+        self.feature_manifest_json = _env_path(
+            "NONAGRI_FEATURE_MANIFEST",
+            self.feature_calc_dir / "feature_manifest.json",
         )
 
         self.parcel_shp = self._detect_parcel_shp()
@@ -140,10 +178,29 @@ class ProjectConfig:
                 "max_workers": _env_int("NONAGRI_MAX_WORKERS", default_workers),
                 "full_months": [4, 5, 6, 7, 8, 9, 10],
             },
+            "indices": {
+                # GF-1 预处理成果通常把表面反射率放大 10000 倍；运行时仍会做范围校验。
+                "reflectance_scale": _env_float("NONAGRI_REFLECTANCE_SCALE", 10000.0),
+                # 数据集未写入 nodata 元数据时，用 0 识别四波段同时为零的背景像元。
+                "input_nodata": _env_optional_float("NONAGRI_INPUT_NODATA", 0.0),
+                "reflectance_min": _env_float("NONAGRI_REFLECTANCE_MIN", -0.10),
+                "reflectance_max": _env_float("NONAGRI_REFLECTANCE_MAX", 1.50),
+                "min_stats_pixels": _env_int("NONAGRI_MIN_STATS_PIXELS", 9),
+                "min_coverage": _env_float("NONAGRI_MIN_COVERAGE", 0.80),
+                "min_index_valid": _env_float("NONAGRI_MIN_INDEX_VALID", 0.80),
+            },
+            "texture": {
+                "min_pixels": _env_int("NONAGRI_TEX_MIN_PIXELS", 9),
+                "levels": _env_int("NONAGRI_TEX_LEVELS", 32),
+                "distances": _env_int_list("NONAGRI_TEX_DISTANCES", [1, 2]),
+            },
+            "quality": {
+                "min_quality": _env_float("NONAGRI_MIN_QUALITY", 0.05),
+            },
             "model": {
                 "random_state": _env_int("NONAGRI_RANDOM_STATE", 42),
-                "n_estimators": _env_int("NONAGRI_RF_TREES", 300),
-                "min_samples_leaf": _env_int("NONAGRI_RF_MIN_LEAF", 2),
+                "n_estimators": _env_int("NONAGRI_RF_TREES", 500),
+                "min_samples_leaf": _env_int("NONAGRI_RF_MIN_LEAF", 3),
                 "high_confidence_threshold": _env_float("NONAGRI_HIGH_CONF_THRESHOLD", 0.80),
                 "high_confidence_margin": _env_float("NONAGRI_HIGH_CONF_MARGIN", 0.30),
             },
@@ -190,6 +247,7 @@ class ProjectConfig:
     def ensure_runtime_dirs(self) -> None:
         """创建脚本输出目录，不会复制或改动原始影像数据。"""
         self.date_out_non_agri_dir.mkdir(parents=True, exist_ok=True)
+        self.feature_calc_dir.mkdir(parents=True, exist_ok=True)
         self.date_process_dir.mkdir(parents=True, exist_ok=True)
         self.raw_data_dir.mkdir(parents=True, exist_ok=True)
         self.sample_dir.mkdir(parents=True, exist_ok=True)
@@ -198,6 +256,8 @@ class ProjectConfig:
         self.feature_long_csv.parent.mkdir(parents=True, exist_ok=True)
         self.feature_wide_csv.parent.mkdir(parents=True, exist_ok=True)
         self.feature_tensor_npy.parent.mkdir(parents=True, exist_ok=True)
+        self.feature_quality_npy.parent.mkdir(parents=True, exist_ok=True)
+        self.feature_manifest_json.parent.mkdir(parents=True, exist_ok=True)
 
     def validate_for_optical(self) -> list[str]:
         errors = self._validate_common_inputs()
@@ -253,6 +313,7 @@ class ProjectConfig:
             f"date_raw_dir = {self.date_raw_dir}",
             f"date_process_dir = {self.date_process_dir}",
             f"date_out_non_agri_dir = {self.date_out_non_agri_dir}",
+            f"feature_calc_dir = {self.feature_calc_dir}",
             f"raw_export_wide_csv = {self.raw_export_wide_csv}",
             f"raw_export_long_csv = {self.raw_export_long_csv}",
             f"sample_dir = {self.sample_dir}",
@@ -266,8 +327,11 @@ class ProjectConfig:
             f"feature_long_csv = {self.feature_long_csv}",
             f"feature_wide_csv = {self.feature_wide_csv}",
             f"feature_tensor_npy = {self.feature_tensor_npy}",
+            f"feature_quality_npy = {self.feature_quality_npy}",
+            f"feature_manifest_json = {self.feature_manifest_json}",
             f"parcel_shp = {self.parcel_shp}",
             f"max_workers = {self.get('processing', 'max_workers')}",
+            f"reflectance_scale = {self.get('indices', 'reflectance_scale')}",
         ]
 
 

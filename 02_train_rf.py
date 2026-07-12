@@ -30,6 +30,7 @@ from sklearn.pipeline import Pipeline
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from project_config import CONFIG  # noqa: E402
+from index_calcu_nonAgri.feature_schema import QUALITY_NON_FEATURE_FIELDS  # noqa: E402
 
 
 LABEL_COL = "label"
@@ -57,6 +58,7 @@ NON_FEATURE_COLUMNS = {
     "confidence",
     "need_check",
     "stability_score",
+    *QUALITY_NON_FEATURE_FIELDS,
 }
 EPS = 1e-12
 

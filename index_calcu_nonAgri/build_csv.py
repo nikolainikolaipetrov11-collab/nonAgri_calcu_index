@@ -4,6 +4,7 @@
 """
 import os
 import glob
+import json
 import pandas as pd
 import numpy as np
 import warnings
@@ -13,16 +14,30 @@ from pathlib import Path
 import sys
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 from project_config import CONFIG
+from feature_schema import (
+    CALC_VERSION,
+    FEATURE_ORDER,
+    LEGACY_TO_SHORT,
+    OPTICAL_FEATURES,
+    OPTICAL_QUALITY_FIELDS,
+    QUALITY_FIELDS,
+    TEXTURE_FEATURES,
+    TEXTURE_QUALITY_FIELDS,
+    delta_field_name,
+    monthly_field_name,
+    validate_schema,
+)
 
 warnings.filterwarnings("ignore")
 logging.basicConfig(level=logging.INFO, format='%(message)s')
 
 CONFIG.ensure_runtime_dirs()
-OUT_DIR = str(CONFIG.date_out_non_agri_dir)
+OUT_DIR = str(CONFIG.feature_calc_dir)
 OUT_PATH = Path(OUT_DIR)
 
 
 FULL_MONTHS = CONFIG.get("processing", "full_months")
+FULL_MONTHS = [int(month) for month in FULL_MONTHS]
 # 优先使用新版 project_config.py 的集中输出路径；若配置文件未同步，回退到 out_nonAgri 默认文件名。
 FEATURE_WIDE_CSV = Path(
     getattr(CONFIG, "feature_wide_csv", OUT_PATH / "Dynamic_TimeSeries_WideTable_Mutation.csv")
@@ -30,144 +45,207 @@ FEATURE_WIDE_CSV = Path(
 FEATURE_TENSOR_NPY = Path(
     getattr(CONFIG, "feature_tensor_npy", OUT_PATH / "Dynamic_TimeSeries_Tensor.npy")
 )
+FEATURE_QUALITY_NPY = Path(
+    getattr(CONFIG, "feature_quality_npy", OUT_PATH / "Dynamic_TimeSeries_Quality.npy")
+)
+FEATURE_MANIFEST_JSON = Path(
+    getattr(CONFIG, "feature_manifest_json", OUT_PATH / "feature_manifest.json")
+)
 
-# ==========================================
-# 核心特征罗盘 (38维)
-# ==========================================
-FEATURE_ORDER = [
-    # 1. 四大植被指数 (20维) - 关注局部骤降 (q05, q10)
-    'NDVI_mean', 'NDVI_median', 'NDVI_cv', 'NDVI_q05', 'NDVI_q10',
-    'EVI_mean', 'EVI_median', 'EVI_cv', 'EVI_q05', 'EVI_q10',
-    'GCVI_mean', 'GCVI_median', 'GCVI_cv', 'GCVI_q05', 'GCVI_q10',
-    'SAVI_mean', 'SAVI_median', 'SAVI_cv', 'SAVI_q05', 'SAVI_q10',
+validate_schema(FULL_MONTHS)
 
-    # 2. 建筑/不透水指数系 ISI + UBI (10维) - 关注局部激增 (q90, q95)
-    'ISI_mean', 'ISI_median', 'ISI_cv', 'ISI_q90', 'ISI_q95',
-    'UBI_mean', 'UBI_median', 'UBI_cv', 'UBI_q90', 'UBI_q95',
 
-    # 3. 水体/坑塘养殖指数 NDWI (5维) - 关注局部激增 (q90, q95)
-    'NDWI_mean', 'NDWI_median', 'NDWI_cv', 'NDWI_q90', 'NDWI_q95',
+def _normalize_parcel_id(df, source_path):
+    if "parcel_id" not in df.columns:
+        raise ValueError(f"缺少 parcel_id 字段：{source_path}")
+    out = df.copy()
+    out["parcel_id"] = out["parcel_id"].astype(str).str.replace(r'\.0$', '', regex=True).str.strip()
+    duplicate_count = int(out["parcel_id"].duplicated().sum())
+    if duplicate_count:
+        logging.warning(f"  [警告] {source_path} 有 {duplicate_count} 条重复 parcel_id，保留第一条。")
+        out = out.drop_duplicates(subset=["parcel_id"], keep="first")
+    return out
 
-    # 4. NIR 物理纹理 (3维) - 关注空间异质性突变
-    'GLCM_Contrast', 'GLCM_Correlation', 'LBP_Variance'
-]
+
+def _numeric_quality(values, default=0.0):
+    return pd.to_numeric(values, errors="coerce").replace([np.inf, -np.inf], np.nan).fillna(default)
+
+
+def _read_month_table(month):
+    opt_path = OUT_PATH / f"Optical_Features_out_{month}.csv"
+    tex_path = OUT_PATH / f"Texture_Features_out_{month}.csv"
+    if not opt_path.exists() or opt_path.stat().st_size == 0:
+        return None
+
+    df_opt = _normalize_parcel_id(pd.read_csv(opt_path, encoding="utf-8-sig"), opt_path)
+    df_opt.rename(columns={name: short for name, short in LEGACY_TO_SHORT.items() if name in df_opt.columns}, inplace=True)
+    missing_optical = [field for field in OPTICAL_FEATURES if field not in df_opt.columns]
+    if missing_optical:
+        raise ValueError(f"{opt_path} 缺少光学特征：{missing_optical}")
+    for field in OPTICAL_QUALITY_FIELDS:
+        if field not in df_opt.columns:
+            df_opt[field] = 0.0 if field != "qa_flag" else 16
+    df_opt = df_opt[["parcel_id", *OPTICAL_QUALITY_FIELDS, *OPTICAL_FEATURES]]
+
+    if tex_path.exists() and tex_path.stat().st_size > 0:
+        df_tex = _normalize_parcel_id(pd.read_csv(tex_path, encoding="utf-8-sig"), tex_path)
+        df_tex.rename(columns={name: short for name, short in LEGACY_TO_SHORT.items() if name in df_tex.columns}, inplace=True)
+        for field in TEXTURE_QUALITY_FIELDS:
+            if field not in df_tex.columns:
+                df_tex[field] = 0.0
+        for field in TEXTURE_FEATURES:
+            if field not in df_tex.columns:
+                df_tex[field] = np.nan
+        df_tex = df_tex[["parcel_id", *TEXTURE_QUALITY_FIELDS, *TEXTURE_FEATURES]]
+        df_month = pd.merge(df_opt, df_tex, on="parcel_id", how="left")
+    else:
+        logging.warning(f"  [质量提示] 缺少 {month} 月纹理文件；纹理保留 NaN，tex_valid=0。")
+        df_month = df_opt.copy()
+        df_month["tex_n"] = 0
+        df_month["tex_valid"] = 0.0
+        for field in TEXTURE_FEATURES:
+            df_month[field] = np.nan
+
+    for field in ["cov_ratio", "idx_valid", "tex_valid"]:
+        df_month[field] = _numeric_quality(df_month[field], default=0.0).clip(0.0, 1.0)
+    df_month["tex_n"] = _numeric_quality(df_month["tex_n"], default=0.0)
+    df_month["qa_flag"] = _numeric_quality(df_month["qa_flag"], default=16).astype(int)
+
+    # 纹理只有 3/38 维，因此纹理缺失不能把光学质量整体归零；按维度占比折算。
+    optical_quality = df_month["cov_ratio"] * df_month["idx_valid"]
+    texture_factor = (len(OPTICAL_FEATURES) + len(TEXTURE_FEATURES) * df_month["tex_valid"]) / len(FEATURE_ORDER)
+    df_month["q_score"] = (optical_quality * texture_factor).clip(0.0, 1.0)
+    return df_month[["parcel_id", *QUALITY_FIELDS, *FEATURE_ORDER]]
+
+
+def _missing_month_table(parcel_ids):
+    """整月缺失时仍保留地块-月份位置，用 qa_flag=16 明确标记，特征保持 NaN。"""
+    result = pd.DataFrame({"parcel_id": parcel_ids})
+    for field in QUALITY_FIELDS:
+        result[field] = 0.0
+    result["qa_flag"] = 16
+    for field in FEATURE_ORDER:
+        result[field] = np.nan
+    return result[["parcel_id", *QUALITY_FIELDS, *FEATURE_ORDER]]
+
+
+def _tensor_values(series):
+    """只在写入张量副本时按列中位数补值；宽表继续保留原始 NaN。"""
+    numeric = pd.to_numeric(series, errors="coerce").replace([np.inf, -np.inf], np.nan)
+    median_value = numeric.median()
+    if pd.isna(median_value):
+        median_value = 0.0
+    return numeric.fillna(median_value).to_numpy(dtype=np.float32)
 
 
 def build_mutation_tensor():
     logging.info("=" * 70)
-    logging.info("🚀 启动流 B 总装车间：时序极值张量与动态突变矩阵构建引擎")
+    logging.info("启动 v2 修正流程：38维时序张量、质量矩阵与可追溯宽表")
     logging.info("=" * 70)
-    logging.info(f"特征 CSV 读取/张量输出目录: {OUT_DIR}")
+    logging.info(f"特征读取/输出目录: {OUT_DIR}")
 
-    available_months = []
-    opt_files = glob.glob(os.path.join(OUT_DIR, 'Optical_Features_out_*.csv'))
-    for f in opt_files:
-        month_str = os.path.basename(f).replace('Optical_Features_out_', '').replace('.csv', '')
-        if month_str.isdigit(): available_months.append(int(month_str))
-
-    available_months.sort()
-    if not available_months:
-        logging.error(f"  ⚠️ [致命错误] 未在输出目录检测到特征文件: {os.path.join(OUT_DIR, 'Optical_Features_out_*.csv')}")
-        logging.error("  请先运行 fenqutongji_nonAgri.py 生成 Optical_Features_out_月份.csv。")
-        return
-
-    global_df = None
-
-    # ---------------------------------------------------------
-    # 阶段 1：基础极值切片无缝拼接
-    # ---------------------------------------------------------
-    logging.info("💡 [1/3] 正在缝合各月切片，组装抗稀释时序底座...")
-    for current_month in available_months:
-        opt_csv = os.path.join(OUT_DIR, f"Optical_Features_out_{current_month}.csv")
-        tex_csv = os.path.join(OUT_DIR, f"Texture_Features_out_{current_month}.csv")
-
-        df_opt = pd.read_csv(opt_csv)
-        # 防弹级地块 ID 处理
-        df_opt['parcel_id'] = df_opt['parcel_id'].astype(str).str.replace(r'\.0$', '', regex=True).str.strip()
-        df_opt = df_opt.drop_duplicates(subset=['parcel_id'], keep='first')
-
-        if not os.path.exists(tex_csv):
-            logging.warning(f"  [-] 警告: 缺失 {current_month} 月物理纹理，本月以 0.0 填补。")
-            df_month = df_opt.copy()
-            for col in ['GLCM_Contrast', 'GLCM_Correlation', 'LBP_Variance']:
-                df_month[col] = 0.0
+    month_tables = {}
+    for month in FULL_MONTHS:
+        table = _read_month_table(month)
+        if table is not None:
+            month_tables[month] = table
+            logging.info(f"  [+] {month} 月：{len(table)} 个地块")
         else:
-            df_tex = pd.read_csv(tex_csv)
-            df_tex['parcel_id'] = df_tex['parcel_id'].astype(str).str.replace(r'\.0$', '', regex=True).str.strip()
-            df_tex = df_tex.drop_duplicates(subset=['parcel_id'], keep='first')
-            df_month = pd.merge(df_opt, df_tex, on='parcel_id', how='left').fillna(0.0)
+            logging.warning(f"  [缺失] {month} 月没有有效光学 CSV，将写入缺月质量标记。")
 
-        # 列名附带月份标记
-        rename_cols = {col: f"{col}_M{current_month}" for col in df_month.columns if col != 'parcel_id'}
-        df_month.rename(columns=rename_cols, inplace=True)
+    if not month_tables:
+        raise FileNotFoundError(
+            f"未在 {OUT_DIR} 找到 Optical_Features_out_4.csv 等 v2 光学特征文件。"
+        )
 
-        if global_df is None:
-            global_df = df_month
+    parcel_ids = sorted(
+        set().union(*(set(table["parcel_id"].tolist()) for table in month_tables.values())),
+        key=lambda value: (not str(value).isdigit(), int(value) if str(value).isdigit() else str(value)),
+    )
+    global_df = pd.DataFrame({"parcel_id": parcel_ids})
+
+    # 每个月都对齐到同一个地块全集。缺失仍为 NaN，并通过 qa_flag/q_score 明确记录。
+    aligned_month_tables = {}
+    for month in FULL_MONTHS:
+        source = month_tables.get(month)
+        if source is None:
+            aligned = _missing_month_table(parcel_ids)
         else:
-            global_df = pd.merge(global_df, df_month, on='parcel_id', how='outer')
+            aligned = pd.DataFrame({"parcel_id": parcel_ids}).merge(source, on="parcel_id", how="left")
+            missing_rows = aligned["qa_flag"].isna()
+            aligned.loc[missing_rows, QUALITY_FIELDS] = 0.0
+            aligned.loc[missing_rows, "qa_flag"] = 16
+        aligned_month_tables[month] = aligned
+        rename_map = {
+            field: monthly_field_name(field, month)
+            for field in [*QUALITY_FIELDS, *FEATURE_ORDER]
+        }
+        global_df = global_df.merge(aligned.rename(columns=rename_map), on="parcel_id", how="left")
 
-    global_df.fillna(0.0, inplace=True)
     parcel_count = len(global_df)
-
-    # ---------------------------------------------------------
-    # 阶段 2：构建 3D 纯净时序张量 (用于备用深度学习/时序模型)
-    # ---------------------------------------------------------
-    logging.info(f"💡 [2/3] 正在执行立体空间拓扑重塑 -> 目标 3D 张量形状: ({parcel_count}, 7, {len(FEATURE_ORDER)})...")
     tensor_3d = np.zeros((parcel_count, len(FULL_MONTHS), len(FEATURE_ORDER)), dtype=np.float32)
+    quality_matrix = np.zeros((parcel_count, len(FULL_MONTHS)), dtype=np.float32)
 
-    for m in available_months:
-        try:
-            t_idx = FULL_MONTHS.index(m)
-        except ValueError:
-            continue
+    for month_index, month in enumerate(FULL_MONTHS):
+        aligned = aligned_month_tables[month]
+        for feature_index, feature_name in enumerate(FEATURE_ORDER):
+            tensor_3d[:, month_index, feature_index] = _tensor_values(aligned[feature_name])
+        quality_matrix[:, month_index] = (
+            pd.to_numeric(aligned["q_score"], errors="coerce")
+            .fillna(0.0)
+            .clip(0.0, 1.0)
+            .to_numpy(dtype=np.float32)
+        )
 
-        current_month_features = [f"{feat}_M{m}" for feat in FEATURE_ORDER]
-        for f_idx, feat_col in enumerate(current_month_features):
-            if feat_col in global_df.columns:
-                tensor_3d[:, t_idx, f_idx] = global_df[feat_col].values
+    logging.info("正在计算只针对相邻月份的一阶差分；任一月份缺失时差分保持 NaN。")
+    delta_groups = {"ubi": [], "ndw": [], "ndv": [], "glc": []}
+    for previous_month, current_month in zip(FULL_MONTHS[:-1], FULL_MONTHS[1:]):
+        definitions = [
+            ("ubi", "ubi_q95", "UBI_q95"),
+            ("ndw", "ndw_q95", "NDW_q95"),
+            ("ndv", "ndv_q05", "NDV_q05"),
+            ("glc", "glc_con", "GLCcon"),
+        ]
+        for group_name, delta_kind, feature_name in definitions:
+            previous_field = monthly_field_name(feature_name, previous_month)
+            current_field = monthly_field_name(feature_name, current_month)
+            delta_field = delta_field_name(delta_kind, previous_month, current_month)
+            global_df[delta_field] = global_df[current_field] - global_df[previous_field]
+            delta_groups[group_name].append(delta_field)
 
-    # ---------------------------------------------------------
-    # 阶段 3：突变特征工程 (一阶差分与极值锁定)
-    # ---------------------------------------------------------
-    logging.info("🚀 [3/3] 激活突变引擎：计算时序一阶差分与极端跃变点...")
-    for i in range(1, len(available_months)):
-        curr_m = available_months[i]
-        prev_m = available_months[i-1]
+    global_df["mxU95"] = global_df[delta_groups["ubi"]].max(axis=1, skipna=True)
+    global_df["mxW95"] = global_df[delta_groups["ndw"]].max(axis=1, skipna=True)
+    global_df["mnV05"] = global_df[delta_groups["ndv"]].min(axis=1, skipna=True)
+    global_df["mxDglc"] = global_df[delta_groups["glc"]].abs().max(axis=1, skipna=True)
 
-        # 1. 抓取局部建筑/水体暴涨 (使用 q95 防空间稀释)
-        if f'UBI_q95_M{curr_m}' in global_df.columns and f'UBI_q95_M{prev_m}' in global_df.columns:
-            global_df[f'delta_UBI_q95_M{curr_m}_M{prev_m}'] = global_df[f'UBI_q95_M{curr_m}'] - global_df[f'UBI_q95_M{prev_m}']
-        if f'NDWI_q95_M{curr_m}' in global_df.columns and f'NDWI_q95_M{prev_m}' in global_df.columns:
-            global_df[f'delta_NDWI_q95_M{curr_m}_M{prev_m}'] = global_df[f'NDWI_q95_M{curr_m}'] - global_df[f'NDWI_q95_M{prev_m}']
+    long_field_violations = [column for column in global_df.columns if len(column) > 10]
+    if long_field_violations:
+        raise ValueError(f"宽表仍有超过 10 字符的字段：{long_field_violations}")
 
-        # 2. 抓取局部植被锐减 (使用 q05 防空间稀释)
-        if f'NDVI_q05_M{curr_m}' in global_df.columns and f'NDVI_q05_M{prev_m}' in global_df.columns:
-            global_df[f'delta_NDVI_q05_M{curr_m}_M{prev_m}'] = global_df[f'NDVI_q05_M{curr_m}'] - global_df[f'NDVI_q05_M{prev_m}']
+    FEATURE_WIDE_CSV.parent.mkdir(parents=True, exist_ok=True)
+    global_df.to_csv(FEATURE_WIDE_CSV, index=False, encoding='utf-8-sig')
+    np.save(FEATURE_TENSOR_NPY, tensor_3d)
+    np.save(FEATURE_QUALITY_NPY, quality_matrix)
 
-        # 3. 抓取纹理剧烈变化 (动土物理印记)
-        if f'GLCM_Contrast_M{curr_m}' in global_df.columns and f'GLCM_Contrast_M{prev_m}' in global_df.columns:
-            global_df[f'delta_Contrast_M{curr_m}_M{prev_m}'] = global_df[f'GLCM_Contrast_M{curr_m}'] - global_df[f'GLCM_Contrast_M{prev_m}']
-
-    # 提取全时段最大突变振幅 (寻找非农化确凿断点)
-    ubi_cols = [c for c in global_df.columns if c.startswith('delta_UBI_q95')]
-    ndwi_cols = [c for c in global_df.columns if c.startswith('delta_NDWI_q95')]
-    ndvi_cols = [c for c in global_df.columns if c.startswith('delta_NDVI_q05')]
-
-    if ubi_cols: global_df['MAX_JUMP_UBI_q95'] = global_df[ubi_cols].max(axis=1)
-    if ndwi_cols: global_df['MAX_JUMP_NDWI_q95'] = global_df[ndwi_cols].max(axis=1)
-    if ndvi_cols: global_df['MAX_DROP_NDVI_q05'] = global_df[ndvi_cols].min(axis=1) # 负值越小代表植被破坏越惨烈
-
-    # 落盘保存
-    wide_csv_path = FEATURE_WIDE_CSV
-    global_df.to_csv(wide_csv_path, index=False, encoding='utf-8-sig')
-
-    tensor_npy_path = FEATURE_TENSOR_NPY
-    np.save(tensor_npy_path, tensor_3d)
+    manifest = {
+        "calc_version": CALC_VERSION,
+        "months": FULL_MONTHS,
+        "parcel_count": parcel_count,
+        "feature_count": len(FEATURE_ORDER),
+        "features": FEATURE_ORDER,
+        "quality_fields": QUALITY_FIELDS,
+        "tensor_shape": list(tensor_3d.shape),
+        "quality_shape": list(quality_matrix.shape),
+        "missing_policy": "CSV keeps NaN; tensor uses per-month per-feature median; all-missing column uses 0",
+    }
+    FEATURE_MANIFEST_JSON.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
     logging.info("\n" + "=" * 70)
-    logging.info(f"  [大功告成] 数据管线全线通车！目标地块数: {parcel_count}")
-    logging.info(f"  -> 3D 张量底座已落盘: {tensor_3d.shape}")
-    logging.info(f"  -> 包含极值差分的宽表已落盘: {wide_csv_path}")
+    logging.info(f"完成：{parcel_count} 个地块，固定 38 维特征")
+    logging.info(f"  -> 宽表（保留 NaN）: {FEATURE_WIDE_CSV}")
+    logging.info(f"  -> 张量（中位数补值）: {FEATURE_TENSOR_NPY} {tensor_3d.shape}")
+    logging.info(f"  -> 质量矩阵: {FEATURE_QUALITY_NPY} {quality_matrix.shape}")
+    logging.info(f"  -> 字段与版本清单: {FEATURE_MANIFEST_JSON}")
     logging.info("=" * 70)
 
 if __name__ == "__main__":

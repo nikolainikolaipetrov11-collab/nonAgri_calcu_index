@@ -4,6 +4,8 @@
 """
 import os
 import glob
+import json
+import re
 import rasterio
 from rasterio.merge import merge
 from rasterio.windows import Window
@@ -12,7 +14,6 @@ import geopandas as gpd
 import pandas as pd
 import numpy as np
 from concurrent.futures import ProcessPoolExecutor, as_completed
-import warnings
 import gc
 import logging
 from pathlib import Path
@@ -20,7 +21,15 @@ from pathlib import Path
 import sys
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 from project_config import CONFIG
-warnings.filterwarnings("ignore")
+from feature_schema import (
+    CALC_VERSION,
+    INDEX_NAMES,
+    OPTICAL_FEATURES,
+    OPTICAL_QUALITY_FIELDS,
+    VEGETATION_INDICES,
+    short_feature_name,
+    validate_schema,
+)
 
 # ==========================================
 # 0. 基础路径与性能配置
@@ -28,12 +37,10 @@ warnings.filterwarnings("ignore")
 logging.basicConfig(level=logging.INFO, format='%(message)s')
 
 
-warnings.filterwarnings("ignore")
-
 CONFIG.ensure_runtime_dirs()
 
 PROCESS_DIR = str(CONFIG.date_process_dir)
-OUT_DIR = str(CONFIG.date_out_non_agri_dir)
+OUT_DIR = str(CONFIG.feature_calc_dir)
 SHP_PATH = str(CONFIG.parcel_shp)
 RAW_DIR = str(CONFIG.date_raw_dir)
 
@@ -41,119 +48,310 @@ RAW_DIR = str(CONFIG.date_raw_dir)
 CHUNK_SIZE = CONFIG.get("processing", "chunk_size")
 MAX_WORKERS = CONFIG.get("processing", "max_workers")
 MOSAIC_CHUNK_SIZE = CONFIG.get("processing", "mosaic_chunk_size")
+FULL_MONTHS = [int(month) for month in CONFIG.get("processing", "full_months")]
+
+REFLECTANCE_SCALE = float(CONFIG.get("indices", "reflectance_scale"))
+INPUT_NODATA = CONFIG.get("indices", "input_nodata")
+REFLECTANCE_MIN = float(CONFIG.get("indices", "reflectance_min"))
+REFLECTANCE_MAX = float(CONFIG.get("indices", "reflectance_max"))
+MIN_STATS_PIXELS = max(3, int(CONFIG.get("indices", "min_stats_pixels")))
+MIN_COVERAGE = float(CONFIG.get("indices", "min_coverage"))
+MIN_INDEX_VALID = float(CONFIG.get("indices", "min_index_valid"))
+
+CORE_QUALITY_INDICES = {"NDVI", "EVI", "GCVI", "SAVI", "NDWI"}
+BAND_DESCRIPTIONS = [
+    "NDVI",
+    "EVI",
+    "GCVI",
+    "SAVI",
+    "ISI_PISI",
+    "UBI",
+    "NDWI",
+    "NIR_REF",
+    "SRC_VALID",
+]
+
+validate_schema(FULL_MONTHS)
 
 
 # ==========================================
 # 1. 核心解算与镶嵌逻辑
 # ==========================================
+def _safe_ratio(numerator, denominator):
+    """只在分母有效时计算比值，避免把除零结果伪装成真实 0。"""
+    result = np.full_like(numerator, np.nan, dtype=np.float32)
+    np.divide(numerator, denominator, out=result, where=np.abs(denominator) > 1e-8)
+    return result
+
+
+def _keep_range(values, lower, upper):
+    """把超出物理合理范围的异常值保留为缺失，而不是强行截到边界。"""
+    return np.where(np.isfinite(values) & (values >= lower) & (values <= upper), values, np.nan).astype(
+        np.float32
+    )
+
+
+def _validate_source_scale(src):
+    """用低分辨率抽样检查反射率缩放，尽早发现 1 与 10000 的量纲配置错误。"""
+    if REFLECTANCE_SCALE <= 0:
+        raise ValueError("NONAGRI_REFLECTANCE_SCALE 必须大于 0。")
+    if src.count < 4:
+        raise ValueError(f"GF-1 输入至少需要 4 个波段，当前只有 {src.count} 个。")
+
+    sample_height = min(src.height, 256)
+    sample_width = min(src.width, 256)
+    sample = src.read(
+        [1, 2, 3, 4],
+        out_shape=(4, sample_height, sample_width),
+        masked=True,
+    ).astype(np.float32)
+    sample_values = sample.filled(np.nan)
+    valid = np.all(np.isfinite(sample_values), axis=0)
+    if INPUT_NODATA is not None:
+        all_nodata = np.all(np.isclose(sample_values, float(INPUT_NODATA), atol=1e-6), axis=0)
+        valid &= ~all_nodata
+    normalized = sample_values[:, valid] / REFLECTANCE_SCALE
+    normalized = normalized[np.isfinite(normalized)]
+    if normalized.size == 0:
+        return
+
+    p99 = float(np.percentile(normalized, 99))
+    if p99 < 0.005:
+        raise ValueError(
+            "抽样反射率几乎为 0，当前缩放系数可能过大。"
+            f"抽样 p99={p99:.6f}，当前 scale={REFLECTANCE_SCALE}；"
+            "若输入已经是 0-1 反射率，请设置 NONAGRI_REFLECTANCE_SCALE=1。"
+        )
+    if p99 > max(REFLECTANCE_MAX * 2.0, 3.0):
+        raise ValueError(
+            "抽样反射率明显过大，当前缩放系数可能过小。"
+            f"抽样 p99={p99:.3f}，当前 scale={REFLECTANCE_SCALE}。"
+        )
+
+
 def calculate_gf1_indices(input_dat, output_tif):
     try:
         with rasterio.open(input_dat) as src:
+            _validate_source_scale(src)
             meta = src.meta.copy()
             img_height, img_width = src.height, src.width
-            meta.update({"driver": "GTiff", "count": 8, "dtype": 'float32', "nodata": np.nan,
+            meta.update({"driver": "GTiff", "count": 9, "dtype": 'float32', "nodata": np.nan,
                          "compress": "lzw", "tiled": True, "blockxsize": 256, "blockysize": 256, "BIGTIFF": "YES"})
 
             with rasterio.open(output_tif, 'w', **meta) as dst:
+                dst.update_tags(
+                    calc_ver=CALC_VERSION,
+                    source_type="single_scene_indices",
+                    reflectance_scale=str(REFLECTANCE_SCALE),
+                )
+                for band_index, description in enumerate(BAND_DESCRIPTIONS, start=1):
+                    dst.set_band_description(band_index, description)
+
                 for row_off in range(0, img_height, CHUNK_SIZE):
                     for col_off in range(0, img_width, CHUNK_SIZE):
                         curr_h = min(CHUNK_SIZE, img_height - row_off)
                         curr_w = min(CHUNK_SIZE, img_width - col_off)
                         window = Window(col_off, row_off, curr_w, curr_h)
 
-                        blue = src.read(1, window=window).astype(np.float32)
-                        green = src.read(2, window=window).astype(np.float32)
-                        red = src.read(3, window=window).astype(np.float32)
-                        nir = src.read(4, window=window).astype(np.float32)
+                        raw_bands = [
+                            src.read(band_index, window=window, masked=True).astype(np.float32).filled(np.nan)
+                            for band_index in [1, 2, 3, 4]
+                        ]
+                        blue_raw, green_raw, red_raw, nir_raw = raw_bands
 
-                        ndvi = np.where((nir + red) == 0, np.nan, (nir - red) / (nir + red))
-                        ndvi = np.where((ndvi >= -0.2) & (ndvi <= 1.0), ndvi, np.nan)
+                        # NoData 元数据和“四波段同时为 0”的背景都要排除。不能让背景参与
+                        # EVI/SAVI/PISI，更不能在后续镶嵌时用 0 覆盖真实负值。
+                        valid_source = np.logical_and.reduce([np.isfinite(band) for band in raw_bands])
+                        if INPUT_NODATA is not None:
+                            all_nodata = np.logical_and.reduce(
+                                [np.isclose(band, float(INPUT_NODATA), atol=1e-6) for band in raw_bands]
+                            )
+                            valid_source &= ~all_nodata
 
-                        evi_denom = (nir + 6.0 * red - 7.5 * blue + 1.0)
-                        evi = np.where(evi_denom == 0, np.nan, 2.5 * (nir - red) / evi_denom)
-                        evi = np.where((evi >= -0.2) & (evi <= 1.5), evi, np.nan)
+                        blue = blue_raw / REFLECTANCE_SCALE
+                        green = green_raw / REFLECTANCE_SCALE
+                        red = red_raw / REFLECTANCE_SCALE
+                        nir = nir_raw / REFLECTANCE_SCALE
+                        for reflectance in [blue, green, red, nir]:
+                            valid_source &= (reflectance >= REFLECTANCE_MIN) & (reflectance <= REFLECTANCE_MAX)
+                            reflectance[~valid_source] = np.nan
 
-                        gcvi = np.where(green == 0, np.nan, (nir / green) - 1.0)
-                        gcvi = np.where((gcvi >= -1.0) & (gcvi <= 5.0), gcvi, np.nan)
+                        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+                            ndvi = _keep_range(_safe_ratio(nir - red, nir + red), -1.0, 1.0)
+                            evi = _keep_range(
+                                _safe_ratio(2.5 * (nir - red), nir + 6.0 * red - 7.5 * blue + 1.0),
+                                -1.0,
+                                2.5,
+                            )
+                            gcvi = _keep_range(_safe_ratio(nir, green) - 1.0, -1.0, 10.0)
+                            savi = _keep_range(_safe_ratio(1.5 * (nir - red), nir + red + 0.5), -1.5, 1.5)
 
-                        L = 0.5
-                        savi_denom = (nir + red + L)
-                        savi = np.where(savi_denom == 0, np.nan, ((nir - red) / savi_denom) * (1.0 + L))
-                        savi = np.where((savi >= -0.2) & (savi <= 1.0), savi, np.nan)
+                            # 该公式原名为 PISI。为兼容项目已有字段暂保留 ISI 名称。
+                            isi = _keep_range(0.8192 * blue - 0.5735 * nir + 0.0750, -1.0, 1.0)
+                            # UBI 公式先保持项目原口径，后续需结合新疆裸土黄金样本做消融验证。
+                            ubi = _keep_range(1.34 * blue - 2.24 * green, -5.0, 5.0)
+                            ndwi = _keep_range(_safe_ratio(green - nir, green + nir), -1.0, 1.0)
 
-                        blue_norm, green_norm, nir_norm = blue / 10000.0, green / 10000.0, nir / 10000.0
+                        index_stack = np.stack([ndvi, evi, gcvi, savi, isi, ubi, ndwi], axis=0)
+                        common_valid = valid_source & np.all(np.isfinite(index_stack), axis=0)
 
-                        isi = 0.8192 * blue_norm - 0.5735 * nir_norm + 0.0750
-                        isi = np.where((isi >= -1.0) & (isi <= 1.0), isi, np.nan)
+                        # 前 8 个业务/纹理波段使用完全一致的有效掩膜。这样按 first-valid
+                        # 镶嵌时，同一像元的整组指数一定来自同一景影像。第 9 波段只记录
+                        # 原始反射率覆盖，用于区分“影像没覆盖”和“指数被质量规则剔除”。
+                        index_stack[:, ~common_valid] = np.nan
+                        nir_reflectance = np.where(common_valid, nir, np.nan).astype(np.float32)
+                        source_valid_band = np.where(valid_source, 1.0, np.nan).astype(np.float32)
+                        dst.write(index_stack.astype(np.float32), indexes=list(range(1, 8)), window=window)
+                        dst.write(nir_reflectance, 8, window=window)
+                        dst.write(source_valid_band, 9, window=window)
 
-                        ubi = 1.34 * blue_norm - 2.24 * green_norm
-                        ubi = np.where((ubi >= -5.0) & (ubi <= 5.0), ubi, np.nan)
-
-                        ndwi = np.where((green + nir) == 0, np.nan, (green - nir) / (green + nir))
-                        ndwi = np.where((ndwi >= -1.0) & (ndwi <= 1.0), ndwi, np.nan)
-
-                        dst.write(ndvi, 1, window=window)
-                        dst.write(evi, 2, window=window)
-                        dst.write(gcvi, 3, window=window)
-                        dst.write(savi, 4, window=window)
-                        dst.write(isi, 5, window=window)
-                        dst.write(ubi, 6, window=window)
-                        dst.write(ndwi, 7, window=window)
-                        dst.write(nir, 8, window=window)
-
-                        del blue, green, red, nir, ndvi, evi, gcvi, savi, isi, ubi, ndwi
+                        del raw_bands, index_stack, nir_reflectance, source_valid_band
         return output_tif, True, ""
     except Exception as e:
         return output_tif, False, str(e)
 
 
 def memory_safe_mosaic(src_paths, out_path, chunk_size=4096):
-    srcs = [rasterio.open(fp) for fp in src_paths]
-    lefts, bottoms = [src.bounds.left for src in srcs], [src.bounds.bottom for src in srcs]
-    rights, tops = [src.bounds.right for src in srcs], [src.bounds.top for src in srcs]
+    """在统一像元网格上按稳定顺序选择第一景有效像元。
 
-    global_left, global_bottom = min(lefts), min(bottoms)
-    global_right, global_top = max(rights), max(tops)
-    res_x, res_y = srcs[0].res
-    width = int(np.ceil((global_right - global_left) / res_x))
-    height = int(np.ceil((global_top - global_bottom) / res_y))
+    单景指数 tif 的前 8 个业务/纹理波段使用共同有效掩膜，因此 ``method='first'`` 会从
+    同一景影像复制整组指数。旧版 ``method='max'`` 会让每个指数各自选择最大值，
+    从而把不同日期的植被、水体和建设指数拼成一个现实中不存在的像元。
+    """
+    if not src_paths:
+        raise ValueError("没有成功生成任何单景指数 tif，无法执行镶嵌。")
 
-    global_transform = rasterio.transform.from_bounds(global_left, global_bottom, global_right, global_top, width,
-                                                      height)
-    meta = srcs[0].meta.copy()
-    meta.update({"height": height, "width": width, "transform": global_transform,
-                 "compress": "lzw", "tiled": True, "blockxsize": 256, "blockysize": 256, "BIGTIFF": "YES",
-                 "nodata": np.nan})
+    srcs = [rasterio.open(fp) for fp in sorted(src_paths)]
+    try:
+        reference = srcs[0]
+        if reference.crs is None:
+            raise ValueError("输入影像缺少 CRS，无法保证多时相空间一致性。")
+        if abs(reference.transform.b) > 1e-9 or abs(reference.transform.d) > 1e-9:
+            raise ValueError("当前镶嵌仅接受北向上、无旋转的预处理影像。")
 
-    bands_count = srcs[0].count
-    logging.info(f"      [*] 正在开辟 {width} x {height} 巨幅基底...")
+        base_transform = reference.transform
+        res_x, res_y = reference.res
+        offsets = []
+        for src in srcs:
+            if src.count != 9:
+                raise ValueError(f"单景指数 tif 必须为 9 波段（含覆盖率辅助波段）：{src.name}")
+            if src.crs != reference.crs or not np.allclose(src.res, reference.res, rtol=0, atol=1e-7):
+                raise ValueError(f"影像 CRS 或分辨率不一致，请先完成配准：{src.name}")
+            col_offset_float = (src.transform.c - base_transform.c) / base_transform.a
+            row_offset_float = (src.transform.f - base_transform.f) / base_transform.e
+            col_offset = int(round(col_offset_float))
+            row_offset = int(round(row_offset_float))
+            if not np.isclose(col_offset_float, col_offset, atol=1e-5) or not np.isclose(
+                row_offset_float, row_offset, atol=1e-5
+            ):
+                raise ValueError(f"影像像元网格未对齐到 1 个像元以内：{src.name}")
+            offsets.append((col_offset, row_offset, src.width, src.height))
 
-    with rasterio.open(out_path, 'w', **meta) as dst:
-        for row_off in range(0, height, chunk_size):
-            for col_off in range(0, width, chunk_size):
-                curr_h, curr_w = min(chunk_size, height - row_off), min(chunk_size, width - col_off)
-                window = Window(col_off, row_off, curr_w, curr_h)
-                win_bounds = rasterio.windows.bounds(window, global_transform)
+        min_col = min(item[0] for item in offsets)
+        min_row = min(item[1] for item in offsets)
+        max_col = max(item[0] + item[2] for item in offsets)
+        max_row = max(item[1] + item[3] for item in offsets)
+        width = max_col - min_col
+        height = max_row - min_row
+        global_transform = base_transform * rasterio.Affine.translation(min_col, min_row)
 
-                intersecting_srcs = [src for src in srcs if
-                                     not (src.bounds.right <= win_bounds[0] or src.bounds.left >= win_bounds[2] or
-                                          src.bounds.top <= win_bounds[1] or src.bounds.bottom >= win_bounds[3])]
-                if not intersecting_srcs: continue
+        meta = reference.meta.copy()
+        meta.update(
+            {
+                "height": height,
+                "width": width,
+                "transform": global_transform,
+                "compress": "lzw",
+                "tiled": True,
+                "blockxsize": 256,
+                "blockysize": 256,
+                "BIGTIFF": "YES",
+                "nodata": np.nan,
+            }
+        )
+        bands_count = reference.count
+        logging.info(f"      [*] 正在开辟 {width} x {height} 统一像元网格...")
 
-                chunk_mosaic, _ = merge(intersecting_srcs, bounds=win_bounds, res=(res_x, res_y), nodata=np.nan,
-                                        method='max')
-                write_h, write_w = min(curr_h, chunk_mosaic.shape[1]), min(curr_w, chunk_mosaic.shape[2])
+        with rasterio.open(out_path, 'w', **meta) as dst:
+            dst.update_tags(
+                calc_ver=CALC_VERSION,
+                mosaic_mode="first_valid_vector",
+                reflectance_scale=str(REFLECTANCE_SCALE),
+            )
+            for band_index, description in enumerate(BAND_DESCRIPTIONS, start=1):
+                dst.set_band_description(band_index, description)
 
-                block = np.full((bands_count, curr_h, curr_w), np.nan, dtype=np.float32)
-                block[:, :write_h, :write_w] = chunk_mosaic[:, :write_h, :write_w]
-                dst.write(block, window=window)
-                del chunk_mosaic, block
-    for src in srcs: src.close()
+            for row_off in range(0, height, chunk_size):
+                for col_off in range(0, width, chunk_size):
+                    curr_h = min(chunk_size, height - row_off)
+                    curr_w = min(chunk_size, width - col_off)
+                    window = Window(col_off, row_off, curr_w, curr_h)
+                    win_bounds = rasterio.windows.bounds(window, global_transform)
+
+                    intersecting_srcs = [
+                        src
+                        for src in srcs
+                        if not (
+                            src.bounds.right <= win_bounds[0]
+                            or src.bounds.left >= win_bounds[2]
+                            or src.bounds.top <= win_bounds[1]
+                            or src.bounds.bottom >= win_bounds[3]
+                        )
+                    ]
+                    if not intersecting_srcs:
+                        continue
+
+                    chunk_mosaic, _ = merge(
+                        intersecting_srcs,
+                        bounds=win_bounds,
+                        res=(res_x, res_y),
+                        nodata=np.nan,
+                        method='first',
+                    )
+                    write_h = min(curr_h, chunk_mosaic.shape[1])
+                    write_w = min(curr_w, chunk_mosaic.shape[2])
+                    block = np.full((bands_count, curr_h, curr_w), np.nan, dtype=np.float32)
+                    block[:, :write_h, :write_w] = chunk_mosaic[:, :write_h, :write_w]
+                    dst.write(block, window=window)
+                    del chunk_mosaic, block
+    finally:
+        for src in srcs:
+            src.close()
 
 
 # ==========================================
 # 2. 多进程内存切片提取特征
 # ==========================================
+def _valid_pixel_values(data):
+    values = data.compressed() if hasattr(data, "compressed") else np.asarray(data).ravel()
+    values = np.asarray(values, dtype=np.float32)
+    return values[np.isfinite(values)]
+
+
+def _estimate_parcel_pixel_count(geom, src):
+    """按地块面积和像元面积估算完整地块像元数，覆盖率分母不能只看裁剪交集。"""
+    if geom is None or geom.is_empty:
+        return 0
+    pixel_area = abs(src.transform.a * src.transform.e - src.transform.b * src.transform.d)
+    if pixel_area <= 0:
+        return 0
+    return max(int(np.ceil(geom.area / pixel_area)), 1)
+
+
+def _empty_feature_result(parcel_id, parcel_pixel_count=0, qa_flag=8):
+    result = {
+        "parcel_id": parcel_id,
+        "px_total": int(parcel_pixel_count),
+        "px_cover": 0,
+        "cov_ratio": 0.0,
+        "idx_valid": 0.0,
+        "qa_flag": int(qa_flag),
+    }
+    for feature_name in OPTICAL_FEATURES:
+        result[feature_name] = np.nan
+    return result
+
+
 def _extract_chunk(args):
     gdf_chunk, tif_path, bands_names = args
     results = []
@@ -163,57 +361,74 @@ def _extract_chunk(args):
         with rasterio.open(tif_path) as src:
             for _, row in gdf_chunk.iterrows():
                 geom, pid = row.geometry, row.parcel_id
-                res = {'parcel_id': pid}
+                parcel_pixel_count = _estimate_parcel_pixel_count(geom, src)
 
                 try:
                     out_image, _ = mask(src, [geom], crop=True, filled=False)
+                    if out_image.shape[0] < 9:
+                        results.append(_empty_feature_result(pid, parcel_pixel_count, qa_flag=8))
+                        continue
+
+                    coverage_data = out_image[8]
+                    covered_pixel_count = int(_valid_pixel_values(coverage_data).size)
+                    if parcel_pixel_count == 0 and covered_pixel_count > 0:
+                        parcel_pixel_count = covered_pixel_count
+                    coverage_ratio = covered_pixel_count / parcel_pixel_count if parcel_pixel_count > 0 else 0.0
+
+                    res = {
+                        "parcel_id": pid,
+                        "px_total": int(parcel_pixel_count),
+                        "px_cover": int(covered_pixel_count),
+                        "cov_ratio": float(np.clip(coverage_ratio, 0.0, 1.0)),
+                    }
+                    core_valid_ratios = []
+
                     for i, b_name in enumerate(bands_names):
                         data = out_image[i]
-                        valid_data = data.compressed()
-                        valid_data = valid_data[~np.isnan(valid_data)]
+                        valid_data = _valid_pixel_values(data)
+                        valid_ratio = valid_data.size / covered_pixel_count if covered_pixel_count > 0 else 0.0
+                        if b_name in CORE_QUALITY_INDICES:
+                            core_valid_ratios.append(float(np.clip(valid_ratio, 0.0, 1.0)))
 
-                        is_veg = b_name in ['NDVI', 'EVI', 'GCVI', 'SAVI']
-
-                        if valid_data.size < 3:
-                            res[f"{b_name}_mean"] = 0.0
-                            res[f"{b_name}_median"] = 0.0
-                            res[f"{b_name}_cv"] = 0.0
-                            if is_veg:
-                                res[f"{b_name}_q05"] = 0.0
-                                res[f"{b_name}_q10"] = 0.0
-                            else:
-                                res[f"{b_name}_q90"] = 0.0
-                                res[f"{b_name}_q95"] = 0.0
+                        statistics = ["mean", "median", "cv", "q05", "q10"] if b_name in VEGETATION_INDICES else [
+                            "mean",
+                            "median",
+                            "cv",
+                            "q90",
+                            "q95",
+                        ]
+                        if valid_data.size < MIN_STATS_PIXELS:
+                            for statistic in statistics:
+                                res[short_feature_name(b_name, statistic)] = np.nan
                         else:
                             mean_val = float(np.mean(valid_data))
-                            res[f"{b_name}_mean"] = mean_val
-                            res[f"{b_name}_median"] = float(np.median(valid_data))
-                            res[f"{b_name}_cv"] = float(np.std(valid_data) / mean_val) if abs(mean_val) > 1e-6 else 0.0
+                            res[short_feature_name(b_name, "mean")] = mean_val
+                            res[short_feature_name(b_name, "median")] = float(np.median(valid_data))
+                            # CV 按定义不能为负；均值接近 0 时保留 NaN，避免伪造一个“稳定的 0”。
+                            res[short_feature_name(b_name, "cv")] = (
+                                float(np.std(valid_data) / abs(mean_val)) if abs(mean_val) > 1e-6 else np.nan
+                            )
 
-
-                            if is_veg:
-                                # 植被抓取底端像元（捕捉破坏）
-                                res[f"{b_name}_q05"] = float(np.percentile(valid_data, 5))
-                                res[f"{b_name}_q10"] = float(np.percentile(valid_data, 10))
+                            if b_name in VEGETATION_INDICES:
+                                res[short_feature_name(b_name, "q05")] = float(np.percentile(valid_data, 5))
+                                res[short_feature_name(b_name, "q10")] = float(np.percentile(valid_data, 10))
                             else:
-                                # 建筑水体抓取顶端像元（捕捉增量）
-                                res[f"{b_name}_q90"] = float(np.percentile(valid_data, 90))
-                                res[f"{b_name}_q95"] = float(np.percentile(valid_data, 95))
+                                res[short_feature_name(b_name, "q90")] = float(np.percentile(valid_data, 90))
+                                res[short_feature_name(b_name, "q95")] = float(np.percentile(valid_data, 95))
 
-                    del out_image, valid_data
+                    index_valid_ratio = float(np.mean(core_valid_ratios)) if core_valid_ratios else 0.0
+                    res["idx_valid"] = index_valid_ratio
+                    qa_flag = 0
+                    if res["cov_ratio"] < MIN_COVERAGE:
+                        qa_flag |= 1
+                    if index_valid_ratio < MIN_INDEX_VALID:
+                        qa_flag |= 2
+                    if covered_pixel_count < MIN_STATS_PIXELS:
+                        qa_flag |= 4
+                    res["qa_flag"] = qa_flag
                 except Exception:
-                    # 全局兜底
-                    for b_name in bands_names:
-                        is_veg = b_name in ['NDVI', 'EVI', 'GCVI', 'SAVI']
-                        res[f"{b_name}_mean"] = 0.0
-                        res[f"{b_name}_median"] = 0.0
-                        res[f"{b_name}_cv"] = 0.0
-                        if is_veg:
-                            res[f"{b_name}_q05"] = 0.0
-                            res[f"{b_name}_q10"] = 0.0
-                        else:
-                            res[f"{b_name}_q90"] = 0.0
-                            res[f"{b_name}_q95"] = 0.0
+                    # 8 表示裁剪或统计异常。保留 NaN 和质量标记，后续可定位地块，不伪造为真实 0。
+                    res = _empty_feature_result(pid, parcel_pixel_count, qa_flag=8)
 
                 results.append(res)
 
@@ -224,12 +439,17 @@ def _extract_chunk(args):
 def extract_optical_features(shp_path, tif_path, output_csv):
     logging.info(f"      [*] 正在加载矢量并投递至 {MAX_WORKERS} 核计算引擎...")
     gdf = gpd.read_file(shp_path)
+    if "parcel_id" not in gdf.columns:
+        raise ValueError(f"地块矢量缺少 parcel_id 字段：{shp_path}")
+    duplicate_count = int(gdf["parcel_id"].duplicated().sum())
+    if duplicate_count:
+        raise ValueError(f"地块矢量存在 {duplicate_count} 个重复 parcel_id，请先修正编号后再提取。")
 
     with rasterio.open(tif_path) as src:
         if gdf.crs != src.crs:
             gdf = gdf.to_crs(src.crs)
 
-    bands = ['NDVI', 'EVI', 'GCVI', 'SAVI', 'ISI', 'UBI', 'NDWI']
+    bands = INDEX_NAMES
 
     num_chunks = MAX_WORKERS * 4
     chunks = np.array_split(gdf, num_chunks)
@@ -243,55 +463,126 @@ def extract_optical_features(shp_path, tif_path, output_csv):
 
     final_df = pd.concat(df_list, ignore_index=True)
 
-    # 动态组装预期列名
-    veg_bands = ['NDVI', 'EVI', 'GCVI', 'SAVI']
-    non_veg_bands = ['ISI', 'UBI', 'NDWI']
-    expected_cols = ['parcel_id']
-    for b in veg_bands:
-        expected_cols.extend([f"{b}_mean", f"{b}_median", f"{b}_cv", f"{b}_q05", f"{b}_q10"])
-    for b in non_veg_bands:
-        expected_cols.extend([f"{b}_mean", f"{b}_median", f"{b}_cv", f"{b}_q90", f"{b}_q95"])
-
+    expected_cols = ['parcel_id', *OPTICAL_QUALITY_FIELDS, *OPTICAL_FEATURES]
     final_df = final_df[expected_cols]
     final_df.to_csv(output_csv, index=False, encoding='utf-8-sig')
+    metadata = {
+        "calc_version": CALC_VERSION,
+        "reflectance_scale": REFLECTANCE_SCALE,
+        "mosaic_mode": "first_valid_vector",
+        "min_stats_pixels": MIN_STATS_PIXELS,
+        "min_coverage": MIN_COVERAGE,
+        "min_index_valid": MIN_INDEX_VALID,
+        "row_count": int(len(final_df)),
+        "quality_fields": OPTICAL_QUALITY_FIELDS,
+        "feature_count": len(OPTICAL_FEATURES),
+        "features": OPTICAL_FEATURES,
+    }
+    Path(output_csv).with_suffix(".meta.json").write_text(
+        json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
 
 
 # ==========================================
 # 3. 主引擎
 # ==========================================
+def _feature_output_is_current(csv_path):
+    path = Path(csv_path)
+    metadata_path = path.with_suffix(".meta.json")
+    if not path.exists() or path.stat().st_size == 0 or not metadata_path.exists():
+        return False
+    try:
+        columns = pd.read_csv(path, nrows=0).columns.tolist()
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    expected = ['parcel_id', *OPTICAL_QUALITY_FIELDS, *OPTICAL_FEATURES]
+    return (
+        columns == expected
+        and metadata.get("calc_version") == CALC_VERSION
+        and metadata.get("reflectance_scale") == REFLECTANCE_SCALE
+        and metadata.get("mosaic_mode") == "first_valid_vector"
+        and metadata.get("min_stats_pixels") == MIN_STATS_PIXELS
+        and metadata.get("min_coverage") == MIN_COVERAGE
+        and metadata.get("min_index_valid") == MIN_INDEX_VALID
+    )
+
+
+def _mosaic_is_current(tif_path):
+    path = Path(tif_path)
+    if not path.exists() or path.stat().st_size == 0:
+        return False
+    try:
+        with rasterio.open(path) as src:
+            tags = src.tags()
+            return (
+                src.count == 9
+                and tags.get("calc_ver") == CALC_VERSION
+                and tags.get("mosaic_mode") == "first_valid_vector"
+                and tags.get("reflectance_scale") == str(REFLECTANCE_SCALE)
+            )
+    except Exception:
+        return False
+
+
+def _discover_month_folders():
+    """只接受配置中的 4-10 月目录，避免把其他临时目录误当成月份。"""
+    discovered = []
+    pattern = re.compile(r"^(?:out_)?(?P<month>\d{1,2})$")
+    for folder_name in os.listdir(RAW_DIR):
+        folder_path = os.path.join(RAW_DIR, folder_name)
+        if not os.path.isdir(folder_path):
+            continue
+        match = pattern.match(folder_name)
+        if not match:
+            logging.warning(f"[跳过] 无法识别为月份目录：{folder_name}")
+            continue
+        month = int(match.group("month"))
+        if month in FULL_MONTHS:
+            discovered.append((month, folder_name, folder_path))
+    return sorted(discovered, key=lambda item: item[0])
+
+
 def main_pipeline():
     logging.info("=" * 65)
     logging.info(f"启动流 B: 高分一号特征提取 (极值重构版) | 进程数: {MAX_WORKERS}")
     logging.info("=" * 65)
     logging.info(f"GF-1 原始影像读取目录: {RAW_DIR}")
     logging.info(f"中间镶嵌结果输出目录: {PROCESS_DIR}")
-    logging.info(f"特征 CSV 输出目录: {OUT_DIR}")
+    logging.info(f"v2 修正特征输出目录: {OUT_DIR}")
+    logging.info(f"反射率缩放系数: {REFLECTANCE_SCALE}")
 
     errors = CONFIG.validate_for_optical()
     if errors:
         logging.error(CONFIG.format_errors("启动失败：必要输入路径不完整。", errors))
         return
 
-    month_folders = sorted([f for f in os.listdir(RAW_DIR) if os.path.isdir(os.path.join(RAW_DIR, f))])
-    for month_folder in month_folders:
-        logging.info(f"\n>>> 正在处理时序节点: {month_folder}")
-        folder_path = os.path.join(RAW_DIR, month_folder)
+    month_folders = _discover_month_folders()
+    if not month_folders:
+        logging.error(f"没有发现 4-10 月原始影像目录：{RAW_DIR}")
+        return
 
-        mosaic_tif_path = os.path.join(PROCESS_DIR, f"Optical_Mosaic_{month_folder}.tif")
-        out_csv_path = os.path.join(OUT_DIR, f"Optical_Features_{month_folder}.csv")
+    for month, month_folder, folder_path in month_folders:
+        month_token = f"out_{month}"
+        logging.info(f"\n>>> 正在处理时序节点: {month_token}（来源目录 {month_folder}）")
 
-        month_str = month_folder.replace('out_', '')
+        mosaic_tif_path = os.path.join(PROCESS_DIR, f"Optical_Mosaic_{month_token}.tif")
+        out_csv_path = os.path.join(OUT_DIR, f"Optical_Features_{month_token}.csv")
+
+        month_str = str(month)
         month_temp_dir = os.path.join(PROCESS_DIR, f"out_tif_{month_str}")
 
-        if os.path.exists(out_csv_path):
-            logging.info(f"  [跳过] 发现 {month_folder} 月特征 CSV 已存在，秒速越过该节点！")
+        if _feature_output_is_current(out_csv_path):
+            logging.info(f"  [跳过] {month} 月 v2 特征和版本元数据均完整。")
             continue
 
-        if os.path.exists(mosaic_tif_path):
-            logging.info(f"  [系统检测] 发现 {month_folder} 月巨型镶嵌矩阵已存在，直达特征并发提取！")
+        if _mosaic_is_current(mosaic_tif_path):
+            logging.info(f"  [系统检测] 发现 {month} 月有效 v2 镶嵌，直接提取地块特征。")
         else:
-            dat_files = glob.glob(os.path.join(folder_path, '*.dat'))
-            if not dat_files: continue
+            dat_files = sorted(glob.glob(os.path.join(folder_path, '*.dat')))
+            if not dat_files:
+                logging.error(f"  [失败] {month} 月目录没有 .dat 文件：{folder_path}")
+                continue
 
             os.makedirs(month_temp_dir, exist_ok=True)
 
@@ -314,17 +605,20 @@ def main_pipeline():
                     else:
                         logging.error(f"      [X] 解算失败: {error_msg}")
 
-            logging.info(f"  [2/3] 启动内存安全型 MVC 镶嵌 (合并 {len(month_tif_list)} 景影像)...")
+            if not month_tif_list:
+                logging.error(f"  [失败] {month} 月所有影像均解算失败，未生成镶嵌。")
+                continue
+            month_tif_list.sort()
+            logging.info(f"  [2/3] 启动同源整组 first-valid 镶嵌（合并 {len(month_tif_list)} 景影像）...")
             memory_safe_mosaic(month_tif_list, mosaic_tif_path, chunk_size=MOSAIC_CHUNK_SIZE)
-            logging.info("      [√] 巨幅镶嵌完成！")
+            logging.info("      [√] 同源整组 first-valid 镶嵌完成！")
 
-            # 注意：按本项目安全要求，脚本不批量删除文件或目录。
-            # 本月单景指数临时 tif 会保留在 month_temp_dir，确认结果无误后如需清理请手动删除。
+            # 按项目安全要求不批量删除临时文件；确认 v2 结果后可由用户手动处理。
             logging.info(f"      [提示] 临时单景指数 tif 已保留: {month_temp_dir}")
 
-        logging.info(f"  [3/3] 正在全速提取 7 大光学指数的极值局部特征矩阵...")
+        logging.info(f"  [3/3] 正在提取 7 类光学指数、覆盖率和有效性字段...")
         extract_optical_features(SHP_PATH, mosaic_tif_path, out_csv_path)
-        logging.info(f"  [√] {month_folder} 节点极值特征矩阵全线提存！")
+        logging.info(f"  [√] {month} 月 v2 光学特征已生成。")
 
 
 if __name__ == "__main__":

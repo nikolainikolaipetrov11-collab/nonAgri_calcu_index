@@ -1,19 +1,7 @@
-"""
-Build a month-by-month long CSV for non-agricultural parcels.
+"""把 v2 月度光学、纹理和质量字段汇总为逐地块逐月份长表。
 
-Input files:
-    Optical_Features_out_4.csv ... Optical_Features_out_10.csv
-    Texture_Features_out_4.csv ... Texture_Features_out_10.csv
-
-Output file:
-    Dynamic_TimeSeries_LongTable.csv
-
-The output columns are:
-    parcel_id, feature columns..., mouth
-
-Note: the field name is kept as "mouth" because the requested header uses
-"mouth(4-10)". Change MOUTH_COLUMN to "month" if you later want the standard
-English spelling.
+输出固定包含 38 维业务特征，并保留 NaN 和质量元数据。字段统一使用
+``month``，所有 CSV 字段名均不超过 10 个字符。
 """
 from __future__ import annotations
 
@@ -21,39 +9,31 @@ import logging
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 from project_config import CONFIG
+from feature_schema import (
+    FEATURE_ORDER,
+    LEGACY_TO_SHORT,
+    OPTICAL_FEATURES,
+    OPTICAL_QUALITY_FIELDS,
+    QUALITY_FIELDS,
+    TEXTURE_FEATURES,
+    TEXTURE_QUALITY_FIELDS,
+    validate_schema,
+)
 
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 
 CONFIG.ensure_runtime_dirs()
-# 输入逐月特征 CSV 和输出长表都统一走 project_config.py，避免公司 E 盘和个人 F 盘来回改脚本。
-OUT_DIR = CONFIG.date_out_non_agri_dir
-FULL_MONTHS = CONFIG.get("processing", "full_months")
-# 优先使用新版 project_config.py 中的长表路径；若公司电脑上配置文件暂未同步，也回退到默认文件名。
+OUT_DIR = CONFIG.feature_calc_dir
+FULL_MONTHS = [int(month) for month in CONFIG.get("processing", "full_months")]
 OUTPUT_CSV = Path(getattr(CONFIG, "feature_long_csv", OUT_DIR / "Dynamic_TimeSeries_LongTable.csv"))
-MOUTH_COLUMN = "mouth"
 
-# These three texture columns are expected from extract_texture_nonAgri.py.
-# If a texture CSV is missing, the script keeps the table structure stable and
-# fills these fields with 0.0, matching the old build_csv.py behavior.
-TEXTURE_COLUMNS = ["GLCM_Contrast", "GLCM_Correlation", "LBP_Variance"]
-
-# CSV headers must not exceed 10 characters. Most names are already short
-# enough; only long names are mapped here. The original CSV files are not
-# changed, only the final long table header is shortened.
-SHORT_COLUMN_NAMES = {
-    "NDVI_median": "NDVI_med",
-    "GCVI_median": "GCVI_med",
-    "SAVI_median": "SAVI_med",
-    "NDWI_median": "NDWI_med",
-    "GLCM_Contrast": "GLCM_Con",
-    "GLCM_Correlation": "GLCM_Cor",
-    "LBP_Variance": "LBP_Var",
-}
+validate_schema(FULL_MONTHS)
 
 
 def normalize_parcel_id(df: pd.DataFrame, source_path: Path) -> pd.DataFrame:
@@ -68,53 +48,8 @@ def normalize_parcel_id(df: pd.DataFrame, source_path: Path) -> pd.DataFrame:
     return df.drop_duplicates(subset=["parcel_id"], keep="first")
 
 
-def shorten_unknown_column(name: str, used_names: set[str]) -> str:
-    """
-    Shorten an unexpected column to <= 10 characters.
-
-    This fallback is only for future extra features not listed in
-    SHORT_COLUMN_NAMES. Known columns use explicit readable names above.
-    """
-    cleaned = "".join(ch for ch in name if ch.isalnum() or ch == "_")
-    base = cleaned[:10] or "feature"
-    candidate = base
-
-    suffix_index = 1
-    while candidate in used_names:
-        suffix = str(suffix_index)
-        candidate = f"{base[:10 - len(suffix)]}{suffix}"
-        suffix_index += 1
-
-    return candidate
-
-
-def build_rename_map(columns: list[str]) -> dict[str, str]:
-    """Create a safe header map and stop early if duplicate names appear."""
-    rename_map: dict[str, str] = {}
-    used_names = {"parcel_id", MOUTH_COLUMN}
-
-    for column in columns:
-        # parcel_id and mouth are fixed required fields. They are created or
-        # preserved by this script, so they must not be renamed.
-        if column in ("parcel_id", MOUTH_COLUMN):
-            continue
-
-        short_name = SHORT_COLUMN_NAMES.get(column, column)
-        if len(short_name) > 10 or short_name in used_names:
-            short_name = shorten_unknown_column(short_name, used_names)
-
-        rename_map[column] = short_name
-        used_names.add(short_name)
-
-    long_names = [name for name in used_names if len(name) > 10]
-    if long_names:
-        raise ValueError(f"Headers longer than 10 characters remain: {long_names}")
-
-    return rename_map
-
-
 def read_month_table(month: int) -> pd.DataFrame | None:
-    """Read one month of optical and texture features, then merge by parcel_id."""
+    """读取一个月并计算质量分；缺失特征保持 NaN。"""
     optical_csv = OUT_DIR / f"Optical_Features_out_{month}.csv"
     texture_csv = OUT_DIR / f"Texture_Features_out_{month}.csv"
 
@@ -122,74 +57,112 @@ def read_month_table(month: int) -> pd.DataFrame | None:
         logging.warning(f"[-] Missing optical CSV for month {month}: {optical_csv}")
         return None
 
-    df_optical = normalize_parcel_id(pd.read_csv(optical_csv), optical_csv)
+    df_optical = normalize_parcel_id(pd.read_csv(optical_csv, encoding="utf-8-sig"), optical_csv)
+    df_optical.rename(
+        columns={name: short for name, short in LEGACY_TO_SHORT.items() if name in df_optical.columns},
+        inplace=True,
+    )
+    missing_optical = [field for field in OPTICAL_FEATURES if field not in df_optical.columns]
+    if missing_optical:
+        raise ValueError(f"{optical_csv} 缺少光学特征：{missing_optical}")
+    for field in OPTICAL_QUALITY_FIELDS:
+        if field not in df_optical.columns:
+            df_optical[field] = 0.0 if field != "qa_flag" else 16
+    df_optical = df_optical[["parcel_id", *OPTICAL_QUALITY_FIELDS, *OPTICAL_FEATURES]]
 
-    if texture_csv.exists():
-        df_texture = normalize_parcel_id(pd.read_csv(texture_csv), texture_csv)
+    if texture_csv.exists() and texture_csv.stat().st_size > 0:
+        df_texture = normalize_parcel_id(pd.read_csv(texture_csv, encoding="utf-8-sig"), texture_csv)
+        df_texture.rename(
+            columns={name: short for name, short in LEGACY_TO_SHORT.items() if name in df_texture.columns},
+            inplace=True,
+        )
+        for field in TEXTURE_QUALITY_FIELDS:
+            if field not in df_texture.columns:
+                df_texture[field] = 0.0
+        for field in TEXTURE_FEATURES:
+            if field not in df_texture.columns:
+                df_texture[field] = np.nan
+        df_texture = df_texture[["parcel_id", *TEXTURE_QUALITY_FIELDS, *TEXTURE_FEATURES]]
         df_month = pd.merge(df_optical, df_texture, on="parcel_id", how="left")
-        for column in TEXTURE_COLUMNS:
-            if column not in df_month.columns:
-                df_month[column] = 0.0
-        df_month[TEXTURE_COLUMNS] = df_month[TEXTURE_COLUMNS].fillna(0.0)
     else:
         logging.warning(f"[-] Missing texture CSV for month {month}: {texture_csv}")
         df_month = df_optical.copy()
-        for column in TEXTURE_COLUMNS:
-            if column not in df_month.columns:
-                df_month[column] = 0.0
+        df_month["tex_n"] = 0
+        df_month["tex_valid"] = 0.0
+        for field in TEXTURE_FEATURES:
+            df_month[field] = np.nan
 
-    df_month[MOUTH_COLUMN] = month
-    return df_month
+    for field in ["cov_ratio", "idx_valid", "tex_valid"]:
+        df_month[field] = (
+            pd.to_numeric(df_month[field], errors="coerce")
+            .replace([np.inf, -np.inf], np.nan)
+            .fillna(0.0)
+            .clip(0.0, 1.0)
+        )
+    optical_quality = df_month["cov_ratio"] * df_month["idx_valid"]
+    texture_factor = (len(OPTICAL_FEATURES) + len(TEXTURE_FEATURES) * df_month["tex_valid"]) / len(FEATURE_ORDER)
+    df_month["q_score"] = (optical_quality * texture_factor).clip(0.0, 1.0)
+    df_month["month"] = int(month)
+    return df_month[["parcel_id", "month", *QUALITY_FIELDS, *FEATURE_ORDER]]
 
 
 def build_long_csv() -> Path:
-    """Combine monthly feature CSV files into one long table."""
+    """汇总完整 4-10 月；整月缺失时生成带 qa_flag=16 的 NaN 记录。"""
     logging.info("=" * 70)
-    logging.info("Building non-agricultural long table...")
-    logging.info(f"Input/output directory: {OUT_DIR}")
+    logging.info("正在构建非农化 v2 逐地块逐月份长表...")
+    logging.info(f"输入目录: {OUT_DIR}")
 
-    month_tables: list[pd.DataFrame] = []
-    feature_columns: list[str] = []
+    month_tables: dict[int, pd.DataFrame] = {}
 
     for month in FULL_MONTHS:
         df_month = read_month_table(int(month))
-        if df_month is None:
-            continue
-
-        # Preserve the first-seen feature order: optical columns first, then
-        # texture columns. This makes the output stable and easy to inspect.
-        for column in df_month.columns:
-            if column not in ("parcel_id", MOUTH_COLUMN) and column not in feature_columns:
-                feature_columns.append(column)
-
-        month_tables.append(df_month)
-        logging.info(f"[+] Month {month}: {len(df_month)} rows")
+        if df_month is not None:
+            month_tables[int(month)] = df_month
+            logging.info(f"[+] 月份 {month}: {len(df_month)} 行")
 
     if not month_tables:
         raise FileNotFoundError(
             f"No monthly Optical_Features_out_*.csv files were found in {OUT_DIR}"
         )
 
-    ordered_columns = ["parcel_id", *feature_columns, MOUTH_COLUMN]
-    rename_map = build_rename_map(ordered_columns)
-
+    parcel_ids = sorted(
+        set().union(*(set(table["parcel_id"].tolist()) for table in month_tables.values())),
+        key=lambda value: (not str(value).isdigit(), int(value) if str(value).isdigit() else str(value)),
+    )
+    base_ids = pd.DataFrame({"parcel_id": parcel_ids})
     aligned_tables = []
-    for df_month in month_tables:
-        aligned = df_month.reindex(columns=ordered_columns)
-        aligned[feature_columns] = aligned[feature_columns].fillna(0.0)
-        aligned_tables.append(aligned)
+    final_columns = ["parcel_id", "month", *QUALITY_FIELDS, *FEATURE_ORDER]
+    for month in FULL_MONTHS:
+        if month in month_tables:
+            aligned = base_ids.merge(month_tables[month], on="parcel_id", how="left")
+            missing_rows = aligned["month"].isna()
+            aligned.loc[missing_rows, "month"] = int(month)
+            aligned.loc[missing_rows, QUALITY_FIELDS] = 0.0
+            aligned.loc[missing_rows, "qa_flag"] = 16
+        else:
+            aligned = base_ids.copy()
+            aligned["month"] = int(month)
+            for field in QUALITY_FIELDS:
+                aligned[field] = 0.0
+            aligned["qa_flag"] = 16
+            for field in FEATURE_ORDER:
+                aligned[field] = np.nan
+            logging.warning(f"[缺失] 月份 {month} 整月无光学特征，已写入缺月记录。")
+        aligned_tables.append(aligned.reindex(columns=final_columns))
 
     long_df = pd.concat(aligned_tables, ignore_index=True)
-    long_df.rename(columns=rename_map, inplace=True)
+    long_df["month"] = long_df["month"].astype(int)
+    long_names = [column for column in long_df.columns if len(column) > 10]
+    if long_names:
+        raise ValueError(f"输出字段超过 10 字符：{long_names}")
 
-    final_columns = ["parcel_id", *[rename_map[col] for col in feature_columns], MOUTH_COLUMN]
-    long_df = long_df[final_columns]
+    OUTPUT_CSV.parent.mkdir(parents=True, exist_ok=True)
     long_df.to_csv(OUTPUT_CSV, index=False, encoding="utf-8-sig")
 
     logging.info("-" * 70)
-    logging.info(f"[OK] Output CSV: {OUTPUT_CSV}")
-    logging.info(f"[OK] Rows: {len(long_df)}, Columns: {len(long_df.columns)}")
-    logging.info("[OK] All output headers are <= 10 characters.")
+    logging.info(f"[完成] 输出 CSV: {OUTPUT_CSV}")
+    logging.info(f"[完成] {len(long_df)} 行，固定 38 维特征 + {len(QUALITY_FIELDS)} 个质量字段")
+    logging.info("[完成] 缺失特征保留 NaN，所有字段名均不超过 10 字符。")
     logging.info("=" * 70)
     return OUTPUT_CSV
 
