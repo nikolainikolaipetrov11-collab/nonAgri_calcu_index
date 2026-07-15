@@ -390,9 +390,15 @@ def _extract_chunk(args):
         with rasterio.open(tif_path) as src:
             for _, row in gdf_chunk.iterrows():
                 geom, pid = row.geometry, row.parcel_id
-                parcel_pixel_count = _estimate_parcel_pixel_count(geom, src)
+                parcel_pixel_count = 0
+
+                if geom is None or geom.is_empty or not geom.is_valid:
+                    # 不丢弃问题地块编号；用 qa_flag=8 和 NaN 明确标记几何无法参与统计。
+                    results.append(_empty_feature_result(pid, parcel_pixel_count, qa_flag=8))
+                    continue
 
                 try:
+                    parcel_pixel_count = _estimate_parcel_pixel_count(geom, src)
                     out_image, _ = mask(src, [geom], crop=True, filled=False)
                     if out_image.shape[0] < 9:
                         results.append(_empty_feature_result(pid, parcel_pixel_count, qa_flag=8))
@@ -465,7 +471,7 @@ def _extract_chunk(args):
     return pd.DataFrame(results)
 
 
-def extract_optical_features(shp_path, tif_path, output_csv):
+def extract_optical_features(shp_path, tif_path, output_csv, source_metadata=None):
     logging.info(f"      [*] 正在加载矢量并投递至 {MAX_WORKERS} 核计算引擎...")
     gdf = gpd.read_file(shp_path)
     if "parcel_id" not in gdf.columns:
@@ -508,6 +514,9 @@ def extract_optical_features(shp_path, tif_path, output_csv):
         "feature_count": len(OPTICAL_FEATURES),
         "features": OPTICAL_FEATURES,
     }
+    # 记录 shp 指纹、运行版本和共享镶嵌身份，避免切换 shp 后误跳过旧 CSV。
+    if source_metadata:
+        metadata.update(source_metadata)
     Path(output_csv).with_suffix(".meta.json").write_text(
         json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8"
     )
@@ -516,7 +525,7 @@ def extract_optical_features(shp_path, tif_path, output_csv):
 # ==========================================
 # 3. 主引擎
 # ==========================================
-def _feature_output_is_current(csv_path):
+def _feature_output_is_current(csv_path, source_metadata=None):
     path = Path(csv_path)
     metadata_path = path.with_suffix(".meta.json")
     if not path.exists() or path.stat().st_size == 0 or not metadata_path.exists():
@@ -527,7 +536,7 @@ def _feature_output_is_current(csv_path):
     except Exception:
         return False
     expected = ['parcel_id', *OPTICAL_QUALITY_FIELDS, *OPTICAL_FEATURES]
-    return (
+    parameters_current = (
         columns == expected
         and metadata.get("calc_version") == CALC_VERSION
         and metadata.get("reflectance_scale") == REFLECTANCE_SCALE
@@ -537,32 +546,45 @@ def _feature_output_is_current(csv_path):
         and metadata.get("min_coverage") == MIN_COVERAGE
         and metadata.get("min_index_valid") == MIN_INDEX_VALID
     )
+    if not parameters_current:
+        return False
+    if source_metadata:
+        return all(metadata.get(key) == value for key, value in source_metadata.items())
+    return True
 
 
 def _mosaic_is_current(tif_path):
+    """判断现有镶嵌能否直接供当前地块统计使用。
+
+    月度镶嵌是与 shp 无关的共享成果。用户已明确负责保证 process 目录中现有
+    ``Optical_Mosaic_out_月份.tif`` 的来源和质量，因此这里不再因版本标签、
+    原始数据签名或反射率参数变化自动重建，只检查文件可读且具有当前流程需要的
+    9 个波段。需要主动重建时仍可使用 ``--rebuild-mosaic``。
+    """
     path = Path(tif_path)
     if not path.exists() or path.stat().st_size == 0:
         return False
     try:
         with rasterio.open(path) as src:
-            tags = src.tags()
-            return (
-                src.count == 9
-                and tags.get("calc_ver") == CALC_VERSION
-                and tags.get("mosaic_mode") == "first_valid_vector"
-                and tags.get("grid_align") == "reference_nearest"
-                and tags.get("reflectance_scale") == str(REFLECTANCE_SCALE)
-            )
-    except Exception:
+            if src.count != 9:
+                logging.warning(
+                    f"  [不能复用] 已有镶嵌波段数为 {src.count}，当前流程需要 9 波段：{path}"
+                )
+                return False
+            return True
+    except Exception as exc:
+        logging.warning(f"  [不能复用] 已有镶嵌无法打开：{path}；{exc}")
         return False
 
 
-def _discover_month_folders():
+def _discover_month_folders(raw_dir=None, full_months=None):
     """只接受配置中的 4-10 月目录，避免把其他临时目录误当成月份。"""
-    discovered = []
+    raw_dir = str(raw_dir or RAW_DIR)
+    allowed_months = {int(month) for month in (full_months or FULL_MONTHS)}
+    discovered_by_month = {}
     pattern = re.compile(r"^(?:out_)?(?P<month>\d{1,2})$")
-    for folder_name in os.listdir(RAW_DIR):
-        folder_path = os.path.join(RAW_DIR, folder_name)
+    for folder_name in os.listdir(raw_dir):
+        folder_path = os.path.join(raw_dir, folder_name)
         if not os.path.isdir(folder_path):
             continue
         match = pattern.match(folder_name)
@@ -570,47 +592,97 @@ def _discover_month_folders():
             logging.warning(f"[跳过] 无法识别为月份目录：{folder_name}")
             continue
         month = int(match.group("month"))
-        if month in FULL_MONTHS:
-            discovered.append((month, folder_name, folder_path))
-    return sorted(discovered, key=lambda item: item[0])
+        if month in allowed_months:
+            existing = discovered_by_month.get(month)
+            if existing is None:
+                discovered_by_month[month] = (month, folder_name, folder_path)
+            else:
+                # 与来源签名逻辑保持一致：同时存在 4 和 out_4 时优先使用简洁的 4 目录。
+                preferred = min(
+                    [existing, (month, folder_name, folder_path)],
+                    key=lambda item: (item[1] != str(month), item[1]),
+                )
+                discovered_by_month[month] = preferred
+                logging.warning(
+                    f"[警告] {month} 月同时存在多个候选目录，仅使用：{preferred[2]}"
+                )
+    return sorted(discovered_by_month.values(), key=lambda item: item[0])
 
 
-def main_pipeline():
+def main_pipeline(
+    shp_path=None,
+    process_dir=None,
+    out_dir=None,
+    raw_dir=None,
+    months=None,
+    source_metadata_factory=None,
+    force_mosaic_months=None,
+):
+    """计算共享月度镶嵌，并为指定 shp 输出逐月光学特征。
+
+    所有参数均保留默认值，因此旧的直接运行方式仍然可用；统一版本入口会显式传入
+    shp、版本输出目录和月份，从而实现不同地块数据之间的结果隔离。
+    """
+    shp_path = str(shp_path or SHP_PATH)
+    process_dir = str(process_dir or PROCESS_DIR)
+    out_dir = str(out_dir or OUT_DIR)
+    raw_dir = str(raw_dir or RAW_DIR)
+    run_months = [int(month) for month in (months or FULL_MONTHS)]
+    force_mosaic_months = {int(month) for month in (force_mosaic_months or set())}
+
     logging.info("=" * 65)
     logging.info(f"启动流 B: 高分一号特征提取 (极值重构版) | 进程数: {MAX_WORKERS}")
     logging.info("=" * 65)
-    logging.info(f"GF-1 原始影像读取目录: {RAW_DIR}")
-    logging.info(f"中间镶嵌结果输出目录: {PROCESS_DIR}")
-    logging.info(f"v2 修正特征输出目录: {OUT_DIR}")
+    logging.info(f"GF-1 原始影像读取目录: {raw_dir}")
+    logging.info(f"地块矢量 shp: {shp_path}")
+    logging.info(f"共享镶嵌结果目录: {process_dir}")
+    logging.info(f"当前版本特征输出目录: {out_dir}")
     logging.info(f"反射率缩放系数: {REFLECTANCE_SCALE}")
 
-    errors = CONFIG.validate_for_optical()
+    errors = []
+    if not Path(raw_dir).is_dir():
+        errors.append(f"GF-1 原始影像目录不存在：{raw_dir}")
+    if not Path(shp_path).is_file():
+        errors.append(f"地块矢量 shp 不存在：{shp_path}")
     if errors:
         logging.error(CONFIG.format_errors("启动失败：必要输入路径不完整。", errors))
         return
 
-    month_folders = _discover_month_folders()
+    Path(process_dir).mkdir(parents=True, exist_ok=True)
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    month_folders = _discover_month_folders(raw_dir, run_months)
     if not month_folders:
-        logging.error(f"没有发现 4-10 月原始影像目录：{RAW_DIR}")
+        logging.error(f"没有发现请求月份的原始影像目录：{raw_dir}")
         return
 
     for month, month_folder, folder_path in month_folders:
         month_token = f"out_{month}"
         logging.info(f"\n>>> 正在处理时序节点: {month_token}（来源目录 {month_folder}）")
 
-        mosaic_tif_path = os.path.join(PROCESS_DIR, f"Optical_Mosaic_{month_token}.tif")
-        out_csv_path = os.path.join(OUT_DIR, f"Optical_Features_{month_token}.csv")
+        mosaic_tif_path = os.path.join(process_dir, f"Optical_Mosaic_{month_token}.tif")
+        out_csv_path = os.path.join(out_dir, f"Optical_Features_{month_token}.csv")
 
         month_str = str(month)
-        month_temp_dir = os.path.join(PROCESS_DIR, f"out_tif_{month_str}")
+        month_temp_dir = os.path.join(process_dir, f"out_tif_{month_str}")
 
-        if _feature_output_is_current(out_csv_path):
+        source_metadata = (
+            source_metadata_factory(month, Path(mosaic_tif_path))
+            if source_metadata_factory is not None
+            else None
+        )
+
+        if month not in force_mosaic_months and _feature_output_is_current(out_csv_path, source_metadata):
             logging.info(f"  [跳过] {month} 月 v2 特征和版本元数据均完整。")
             continue
 
-        if _mosaic_is_current(mosaic_tif_path):
-            logging.info(f"  [系统检测] 发现 {month} 月有效 v2 镶嵌，直接提取地块特征。")
+        if month not in force_mosaic_months and _mosaic_is_current(mosaic_tif_path):
+            logging.info(
+                f"  [直接复用] 已发现 {month} 月 9 波段镶嵌，不再生成 out_tif_{month}，"
+                "直接提取当前 shp 的地块特征。"
+            )
         else:
+            if month in force_mosaic_months:
+                logging.info(f"  [明确重建] 已通过 --rebuild-mosaic 指定 {month} 月，将重建共享镶嵌。")
             dat_files = sorted(glob.glob(os.path.join(folder_path, '*.dat')))
             if not dat_files:
                 logging.error(f"  [失败] {month} 月目录没有 .dat 文件：{folder_path}")
@@ -649,7 +721,13 @@ def main_pipeline():
             logging.info(f"      [提示] 临时单景指数 tif 已保留: {month_temp_dir}")
 
         logging.info(f"  [3/3] 正在提取 7 类光学指数、覆盖率和有效性字段...")
-        extract_optical_features(SHP_PATH, mosaic_tif_path, out_csv_path)
+        # 镶嵌可能刚刚生成，因此此处重新取得身份标记再写入 CSV 元数据。
+        source_metadata = (
+            source_metadata_factory(month, Path(mosaic_tif_path))
+            if source_metadata_factory is not None
+            else None
+        )
+        extract_optical_features(shp_path, mosaic_tif_path, out_csv_path, source_metadata)
         logging.info(f"  [√] {month} 月 v2 光学特征已生成。")
 
 

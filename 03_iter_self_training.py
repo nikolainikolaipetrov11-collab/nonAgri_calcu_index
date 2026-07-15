@@ -11,9 +11,12 @@
     1. 黄金样本来自人工核查，不受阈值分割 conf 和模型预测置信度限制。
     2. 阈值样本采用受控伪标签策略，只有“规则标签和模型预测一致且模型也高置信”才加入训练。
     3. 每轮训练前按 month + label 做均衡采样，避免 0/3 类数量压过 1/2 类。
+    4. 最终按主动学习价值分数推送人工指定数量的优先核查样本。
 """
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
 import pickle
 import re
@@ -24,7 +27,9 @@ import numpy as np
 import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.impute import SimpleImputer
+from sklearn.metrics import f1_score, log_loss, recall_score
 from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from project_config import CONFIG  # noqa: E402
@@ -42,7 +47,8 @@ LABEL_NAMES = {
     2: "wat",
     3: "soil",
 }
-TRAIN_MONTHS = [4, 5, 6, 7, 8, 9]
+# 训练、黄金样本回流和主动学习统一覆盖项目定义的完整生长季 4-10 月。
+TRAIN_MONTHS = [int(month) for month in CONFIG.get("processing", "full_months")]
 KEY_COLS = [ID_COL, MONTH_COL]
 GOLD_REQUIRED_COLUMNS = [ID_COL, MONTH_COL, LABEL_COL]
 EPS = 1e-12
@@ -65,6 +71,21 @@ NON_FEATURE_COLUMNS = {
     "p_margin",
     "need_chk",
     "chk_rsn",
+    "al_score",
+    "al_rank",
+    "al_ent",
+    "al_munc",
+    "al_dis",
+    "al_rare",
+    "al_qual",
+    "al_drift",
+    "al_rsn",
+    "is_query",
+    "human_lbl",
+    "prv_lbl",
+    "prv_conf",
+    "sel_score",
+    "sel_order",
     "is_gold",
     "row_key",
     *QUALITY_NON_FEATURE_FIELDS,
@@ -171,6 +192,34 @@ def load_gold_samples(source: pd.DataFrame, features: list[str]) -> pd.DataFrame
     merged["pse_iter"] = -1
     merged["row_key"] = row_key(merged)
     return merged
+
+
+def split_gold_samples(gold: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """按地块稳定划分黄金训练集和冠军验证集。
+
+    同一地块的所有月份必须在同一侧，防止同一地块的光谱特征同时出现在训练集
+    和验证集中，导致冠军评估虚高。哈希划分对后续新增样本也是稳定的。
+    """
+    if gold.empty:
+        return gold.copy(), gold.copy()
+
+    ratio = float(CONFIG.get("champion", "validation_ratio"))
+    if not 0.0 <= ratio < 1.0:
+        raise ValueError("冠军验证集比例必须满足 0 <= ratio < 1。")
+    if ratio <= 0.0:
+        return gold.copy(), gold.iloc[0:0].copy()
+
+    def hash_fraction(parcel_id: object) -> float:
+        digest = hashlib.sha256(str(parcel_id).encode("utf-8")).digest()
+        return int.from_bytes(digest[:8], "big") / float(2**64)
+
+    validation_parcels = {
+        parcel_id
+        for parcel_id in gold[ID_COL].drop_duplicates().tolist()
+        if hash_fraction(parcel_id) < ratio
+    }
+    is_validation = gold[ID_COL].isin(validation_parcels)
+    return gold.loc[~is_validation].copy(), gold.loc[is_validation].copy()
 
 
 def make_rule_pool(source: pd.DataFrame, gold_keys: set[str]) -> pd.DataFrame:
@@ -295,6 +344,220 @@ def predict_with_meta(model: Pipeline, df: pd.DataFrame, features: list[str]) ->
     return out
 
 
+def predict_probability_matrix(
+    model: Pipeline,
+    df: pd.DataFrame,
+    features: list[str],
+) -> np.ndarray:
+    """按固定 0/1/2/3 顺序返回概率，便于跨版本模型公平比较。"""
+    missing = [col for col in features if col not in df.columns]
+    if missing:
+        raise ValueError(f"冠军模型所需特征已缺失：{missing}")
+
+    raw_proba = model.predict_proba(df[features])
+    classes = model.named_steps["rf"].classes_.astype(int)
+    full_proba = np.zeros((len(df), len(LABEL_VALUES)), dtype=float)
+    for raw_index, label in enumerate(classes):
+        if int(label) in LABEL_VALUES:
+            full_proba[:, LABEL_VALUES.index(int(label))] = raw_proba[:, raw_index]
+    row_sum = full_proba.sum(axis=1, keepdims=True)
+    return np.divide(
+        full_proba,
+        row_sum,
+        out=np.full_like(full_proba, 1.0 / len(LABEL_VALUES)),
+        where=row_sum > EPS,
+    )
+
+
+def evaluate_model(
+    model: Pipeline,
+    features: list[str],
+    validation: pd.DataFrame,
+) -> dict:
+    """只在未参与训练的黄金验证样本上计算冠军晋级指标。"""
+    y_true = validation[LABEL_COL].astype(int).to_numpy()
+    proba = predict_probability_matrix(model, validation, features)
+    y_pred = np.asarray(LABEL_VALUES, dtype=int)[np.argmax(proba, axis=1)]
+    recalls = recall_score(
+        y_true,
+        y_pred,
+        labels=LABEL_VALUES,
+        average=None,
+        zero_division=0,
+    )
+    return {
+        "rows": int(len(validation)),
+        "class_counts": {
+            str(label): int((y_true == label).sum()) for label in LABEL_VALUES
+        },
+        "macro_f1": float(
+            f1_score(
+                y_true,
+                y_pred,
+                labels=LABEL_VALUES,
+                average="macro",
+                zero_division=0,
+            )
+        ),
+        "log_loss": float(log_loss(y_true, np.clip(proba, EPS, 1.0), labels=LABEL_VALUES)),
+        "recall": {
+            str(label): float(recalls[index]) for index, label in enumerate(LABEL_VALUES)
+        },
+    }
+
+
+def validation_is_ready(validation: pd.DataFrame) -> tuple[bool, str]:
+    """验证样本不足时不做形式化晋级，避免用极少样本误判模型优劣。"""
+    min_rows = int(CONFIG.get("champion", "min_validation_rows"))
+    min_per_class = int(CONFIG.get("champion", "min_validation_per_class"))
+    if len(validation) < min_rows:
+        return False, f"validation_rows<{min_rows}"
+    counts = validation[LABEL_COL].value_counts()
+    sparse = [label for label in LABEL_VALUES if int(counts.get(label, 0)) < min_per_class]
+    if sparse:
+        return False, f"validation_class_too_small:{','.join(map(str, sparse))}"
+    return True, "ready"
+
+
+def load_champion_bundle() -> tuple[str | None, dict | None]:
+    """读取当前正式冠军；latest_run 仍仅表示最近一次候选运行。"""
+    pointer = CONFIG.iter_selftrain_dir / "champion_run.txt"
+    if not pointer.exists():
+        return None, None
+    run_name = pointer.read_text(encoding="utf-8").strip()
+    model_path = CONFIG.iter_selftrain_dir / run_name / "iter_model.pkl"
+    if not run_name or not model_path.exists():
+        print(f"[冠军] 指针无效，找不到模型：{model_path}")
+        return None, None
+    try:
+        with model_path.open("rb") as f:
+            bundle = pickle.load(f)
+    except (
+        OSError,
+        pickle.PickleError,
+        EOFError,
+        ModuleNotFoundError,
+        AttributeError,
+        ValueError,
+    ) as exc:
+        print(f"[冠军] 模型读取失败，将当前候选作为新的基线：{exc}")
+        return None, None
+    return run_name, bundle
+
+
+def decide_champion_promotion(
+    candidate_model: Pipeline,
+    candidate_features: list[str],
+    validation: pd.DataFrame,
+    previous_run: str | None,
+    previous_bundle: dict | None,
+) -> dict:
+    """比较候选和冠军；只有主要指标改善且少数类没有明显退化才晋级。"""
+    ready, ready_reason = validation_is_ready(validation)
+    decision: dict = {
+        "config": dict(CONFIG._settings["champion"]),
+        "previous_champion": previous_run,
+        "validation_ready": ready,
+        "validation_reason": ready_reason,
+        "promoted": False,
+        "reason": "",
+        "candidate": None,
+        "champion": None,
+        "deltas": None,
+    }
+
+    if not validation.empty:
+        decision["candidate"] = evaluate_model(candidate_model, candidate_features, validation)
+
+    if previous_bundle is None:
+        decision["promoted"] = True
+        decision["reason"] = "bootstrap_first_champion"
+        return decision
+
+    if not ready:
+        decision["reason"] = "keep_champion_until_validation_ready"
+        return decision
+
+    try:
+        champion_metrics = evaluate_model(
+            previous_bundle["model"],
+            list(previous_bundle["features"]),
+            validation,
+        )
+    except (KeyError, ValueError) as exc:
+        decision["promoted"] = True
+        decision["reason"] = f"previous_champion_incompatible:{exc}"
+        return decision
+
+    candidate_metrics = decision["candidate"]
+    assert candidate_metrics is not None
+    decision["champion"] = champion_metrics
+    macro_gain = candidate_metrics["macro_f1"] - champion_metrics["macro_f1"]
+    loss_rise = candidate_metrics["log_loss"] - champion_metrics["log_loss"]
+    recall_deltas = {
+        str(label): candidate_metrics["recall"][str(label)]
+        - champion_metrics["recall"][str(label)]
+        for label in LABEL_VALUES
+    }
+    minority_gain = (recall_deltas["1"] + recall_deltas["2"]) / 2.0
+    decision["deltas"] = {
+        "macro_f1": float(macro_gain),
+        "log_loss": float(loss_rise),
+        "minority_recall_mean": float(minority_gain),
+        "recall": {key: float(value) for key, value in recall_deltas.items()},
+    }
+
+    cfg = CONFIG._settings["champion"]
+    improved = macro_gain >= float(cfg["min_macro_f1_gain"]) or (
+        macro_gain >= -float(cfg["max_macro_f1_drop"])
+        and minority_gain >= float(cfg["min_minority_recall_gain"])
+    )
+    protected = (
+        recall_deltas["1"] >= -float(cfg["max_minority_recall_drop"])
+        and recall_deltas["2"] >= -float(cfg["max_minority_recall_drop"])
+        and loss_rise <= float(cfg["max_log_loss_rise"])
+    )
+    decision["promoted"] = bool(improved and protected)
+    decision["reason"] = "metrics_improved" if decision["promoted"] else "metrics_not_better"
+    return decision
+
+
+def add_champion_drift(
+    pred_df: pd.DataFrame,
+    previous_bundle: dict | None,
+) -> pd.DataFrame:
+    """加入新旧模型分歧；分歧大说明模型边界不稳定，适合优先人工核查。"""
+    if previous_bundle is None:
+        return pred_df
+    out = pred_df.copy()
+    try:
+        previous_proba = predict_probability_matrix(
+            previous_bundle["model"],
+            out,
+            list(previous_bundle["features"]),
+        )
+    except (KeyError, ValueError) as exc:
+        print(f"[主动学习] 无法计算冠军分歧，本次跳过该分项：{exc}")
+        return pred_df
+
+    current_cols = [f"p{label}_{LABEL_NAMES[label]}" for label in LABEL_VALUES]
+    current_proba = np.clip(out[current_cols].to_numpy(dtype=float), EPS, 1.0)
+    current_proba /= current_proba.sum(axis=1, keepdims=True)
+    previous_proba = np.clip(previous_proba, EPS, 1.0)
+    mixture = 0.5 * (current_proba + previous_proba)
+    js_divergence = 0.5 * (
+        (current_proba * np.log(current_proba / mixture)).sum(axis=1)
+        + (previous_proba * np.log(previous_proba / mixture)).sum(axis=1)
+    ) / np.log(2.0)
+
+    previous_index = np.argmax(previous_proba, axis=1)
+    out["prv_lbl"] = np.asarray(LABEL_VALUES, dtype=int)[previous_index]
+    out["prv_conf"] = previous_proba[np.arange(len(out)), previous_index]
+    label_changed = (out["prv_lbl"].astype(int) != out["pred_lbl"].astype(int)).astype(float)
+    out["al_drift"] = np.clip(0.5 * label_changed + 0.5 * js_divergence, 0.0, 1.0)
+    return out
+
+
 def append_pseudo_labels(pred_df: pd.DataFrame, round_no: int, pseudo_weight: float) -> pd.DataFrame:
     model_conf = CONFIG.get("self_training", "model_conf")
     model_margin = CONFIG.get("self_training", "model_margin")
@@ -369,7 +632,274 @@ def mark_final_check(pred_df: pd.DataFrame, train_keys: set[str]) -> pd.DataFram
     return out
 
 
-def main() -> None:
+def _active_learning_weights(include_drift: bool = True) -> dict[str, float]:
+    """读取并归一化主动学习权重，避免人工配置时必须精确凑成 1。"""
+    cfg = CONFIG._settings["active_learning"]
+    weights = {
+        "entropy": float(cfg["entropy_weight"]),
+        "margin": float(cfg["margin_weight"]),
+        "conflict": float(cfg["conflict_weight"]),
+        "rarity": float(cfg["rarity_weight"]),
+        "quality": float(cfg["quality_weight"]),
+    }
+    if include_drift:
+        weights["drift"] = float(cfg["drift_weight"])
+    if any(value < 0 for value in weights.values()):
+        raise ValueError("主动学习评分权重不能为负数，请检查 NONAGRI_AL_*_W 配置。")
+    total = sum(weights.values())
+    if total <= EPS:
+        raise ValueError("主动学习评分权重之和必须大于 0。")
+    return {name: value / total for name, value in weights.items()}
+
+
+def score_active_learning_pool(
+    pred_df: pd.DataFrame,
+    train_df: pd.DataFrame,
+    gold_keys: set[str],
+) -> pd.DataFrame:
+    """计算未人工确认样本的标注价值分数，分数越高越应优先核查。
+
+    主动学习的核心是优先标注模型最拿不准、规则与模型有冲突、且当前训练集
+    覆盖较少的月-类别组合。影像质量只作为“是否容易可靠判读”的加分项，
+    避免把大量低质量影像推给人工却无法得到可信标签。
+    """
+    pool = pred_df[
+        pred_df[MONTH_COL].isin(TRAIN_MONTHS)
+        & (~pred_df["row_key"].isin(gold_keys))
+    ].copy()
+    if pool.empty:
+        return pool
+
+    prob_cols = [f"p{label}_{LABEL_NAMES[label]}" for label in LABEL_VALUES]
+    probs = pool[prob_cols].to_numpy(dtype=float)
+    probs = np.clip(probs, EPS, 1.0)
+    probs = probs / probs.sum(axis=1, keepdims=True)
+
+    # 归一化熵：四类概率越接近，值越接近 1，说明一次人工标注的信息增益越大。
+    pool["al_ent"] = -(probs * np.log(probs)).sum(axis=1) / np.log(len(LABEL_VALUES))
+    # 前两类概率差越小，模型越难决策，因此用 1-margin 表示边界不确定性。
+    pool["al_munc"] = 1.0 - pool["p_margin"].astype(float).clip(0.0, 1.0)
+    pool["al_dis"] = (
+        pool["src_lbl"].astype(int) != pool["pred_lbl"].astype(int)
+    ).astype(float)
+
+    # 稀缺度按“月份 + 模型预测类别”计算。当前训练池中越少的组合，越值得补标。
+    group_counts = train_df.groupby([MONTH_COL, LABEL_COL]).size()
+    month_max = group_counts.groupby(level=0).max().to_dict()
+    group_keys = pd.MultiIndex.from_arrays(
+        [pool[MONTH_COL].astype(int), pool["pred_lbl"].astype(int)]
+    )
+    counts = group_counts.reindex(group_keys, fill_value=0).to_numpy(dtype=float)
+    max_counts = pool[MONTH_COL].map(month_max).fillna(0).to_numpy(dtype=float)
+    rarity = np.ones(len(pool), dtype=float)
+    has_training_group = max_counts > 0
+    rarity[has_training_group] = 1.0 - np.sqrt(
+        counts[has_training_group] / max_counts[has_training_group]
+    )
+    pool["al_rare"] = np.clip(rarity, 0.0, 1.0)
+
+    if "q_score" in pool.columns:
+        quality = pd.to_numeric(pool["q_score"], errors="coerce").fillna(0.5)
+        pool["al_qual"] = quality.clip(0.0, 1.0)
+    else:
+        # 旧版输入没有 q_score 时不惩罚样本，保持向后兼容。
+        pool["al_qual"] = 1.0
+
+    has_drift = "al_drift" in pool.columns
+    weights = _active_learning_weights(include_drift=has_drift)
+    pool["al_score"] = (
+        weights["entropy"] * pool["al_ent"]
+        + weights["margin"] * pool["al_munc"]
+        + weights["conflict"] * pool["al_dis"]
+        + weights["rarity"] * pool["al_rare"]
+        + weights["quality"] * pool["al_qual"]
+    ).clip(0.0, 1.0)
+    if has_drift:
+        pool["al_score"] = (
+            pool["al_score"] + weights["drift"] * pool["al_drift"].clip(0.0, 1.0)
+        ).clip(0.0, 1.0)
+
+    # 原因字段让人工知道样本为何排在前面；字段名保持不超过 10 个字符。
+    reasons = pd.Series("", index=pool.index, dtype="object")
+    reason_masks = [
+        (pool["al_dis"] >= 1.0, "conflict"),
+        ((pool["al_ent"] >= 0.60) | (pool["al_munc"] >= 0.80), "uncert"),
+        (pool["al_rare"] >= 0.50, "rare"),
+    ]
+    if has_drift:
+        reason_masks.append((pool["al_drift"] >= 0.50, "drift"))
+    for mask, label in reason_masks:
+        current = reasons.loc[mask]
+        reasons.loc[mask] = np.where(current.eq(""), label, current + "+" + label)
+    pool["al_rsn"] = reasons.mask(reasons.eq(""), "mixed")
+    pool = pool.sort_values(
+        ["al_score", "al_ent", "p_margin", "row_key"],
+        ascending=[False, False, True, True],
+        kind="stable",
+    ).reset_index(drop=True)
+    pool["al_rank"] = np.arange(1, len(pool) + 1, dtype=int)
+    pool["is_query"] = False
+    pool["human_lbl"] = pd.Series(pd.NA, index=pool.index, dtype="Int64")
+    return pool
+
+
+def select_active_learning_query(
+    pool: pd.DataFrame,
+    query_size: int,
+    features: list[str],
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """在高价值候选中兼顾特征差异和月-类别覆盖，避免推送大量重复样本。"""
+    if query_size < 0:
+        raise ValueError("主动学习推送数量不能小于 0。")
+    scored_pool = pool.copy()
+    actual_size = min(query_size, len(scored_pool))
+    scored_pool["sel_score"] = np.nan
+    scored_pool["sel_order"] = pd.Series(pd.NA, index=scored_pool.index, dtype="Int64")
+    if actual_size == 0:
+        return scored_pool, scored_pool.iloc[0:0].copy()
+
+    cfg = CONFIG._settings["active_learning"]
+    multiplier = int(cfg["preselect_multiplier"])
+    if multiplier < 1:
+        raise ValueError("主动学习预选倍数必须大于或等于 1。")
+    raw_weights = {
+        "value": float(cfg["select_value_weight"]),
+        "diversity": float(cfg["select_diversity_weight"]),
+        "group": float(cfg["select_group_weight"]),
+    }
+    if any(value < 0 for value in raw_weights.values()) or sum(raw_weights.values()) <= EPS:
+        raise ValueError("主动学习批量选择权重必须非负，且权重之和大于 0。")
+    total_weight = sum(raw_weights.values())
+    weights = {name: value / total_weight for name, value in raw_weights.items()}
+
+    diverse_size = min(actual_size, int(cfg["diversity_query_cap"]))
+    candidate_cap = int(cfg["diversity_candidate_cap"])
+    if diverse_size < 1 or candidate_cap < diverse_size:
+        raise ValueError("主动学习多样性上限必须大于 0，且候选上限不能小于多样性数量。")
+    preselect_size = min(
+        len(scored_pool),
+        max(diverse_size, min(multiplier * actual_size, candidate_cap)),
+    )
+    candidates = scored_pool.iloc[:preselect_size].copy()
+    matrix = SimpleImputer(strategy="median").fit_transform(candidates[features])
+    if matrix.shape[1] > 0:
+        matrix = StandardScaler().fit_transform(matrix)
+
+    # 贪心选择同时考虑固有价值、与已选样本的最小特征距离、月-类别重复次数。
+    base_value = candidates["al_score"].to_numpy(dtype=float)
+    available = np.ones(len(candidates), dtype=bool)
+    min_distance = np.ones(len(candidates), dtype=float)
+    group_keys = list(zip(candidates[MONTH_COL].astype(int), candidates["pred_lbl"].astype(int)))
+    group_selected: dict[tuple[int, int], int] = {}
+    selected_local: list[int] = []
+    selected_scores: list[float] = []
+
+    for _ in range(diverse_size):
+        group_bonus = np.asarray(
+            [1.0 / np.sqrt(1.0 + group_selected.get(key, 0)) for key in group_keys],
+            dtype=float,
+        )
+        combined = (
+            weights["value"] * base_value
+            + weights["diversity"] * min_distance
+            + weights["group"] * group_bonus
+        )
+        combined[~available] = -np.inf
+        chosen = int(np.argmax(combined))
+        selected_local.append(chosen)
+        selected_scores.append(float(combined[chosen]))
+        available[chosen] = False
+        group_key = group_keys[chosen]
+        group_selected[group_key] = group_selected.get(group_key, 0) + 1
+
+        if matrix.shape[1] > 0:
+            distance = np.sqrt(np.mean((matrix - matrix[chosen]) ** 2, axis=1))
+            normalized_distance = distance / (1.0 + distance)
+            min_distance = np.minimum(min_distance, normalized_distance)
+        min_distance[~available] = 0.0
+
+    selected_index = candidates.index[np.asarray(selected_local, dtype=int)].tolist()
+    # 超大批量先完成有代表性的多样性部分，其余按价值顺序补齐，保证任意数量都可控。
+    if actual_size > diverse_size:
+        selected_set = set(selected_index)
+        fill_index = [index for index in scored_pool.index if index not in selected_set]
+        selected_index.extend(fill_index[: actual_size - diverse_size])
+        selected_scores.extend(
+            scored_pool.loc[selected_index[diverse_size:], "al_score"].astype(float).tolist()
+        )
+    scored_pool.loc[selected_index, "is_query"] = True
+    scored_pool.loc[selected_index, "sel_score"] = selected_scores
+    scored_pool.loc[selected_index, "sel_order"] = np.arange(1, actual_size + 1, dtype=int)
+    query = scored_pool.loc[selected_index].copy().sort_values("sel_order", kind="stable")
+    return scored_pool, query
+
+
+def make_iteration_summary(pred_df: pd.DataFrame, round_no: int) -> pd.DataFrame:
+    """提取每轮对比所需的紧凑字段；完整概率和特征仍保存在 iterN_pred.csv。"""
+    prefix = f"i{round_no}"
+    summary = pred_df[["row_key"]].copy()
+    summary[f"{prefix}_lbl"] = pred_df["pred_lbl"].astype(int)
+    summary[f"{prefix}_conf"] = pred_df["mdl_conf"].astype(float)
+    summary[f"{prefix}_marg"] = pred_df["p_margin"].astype(float)
+    for label in LABEL_VALUES:
+        summary[f"{prefix}_p{label}"] = pred_df[f"p{label}_{LABEL_NAMES[label]}"].astype(float)
+    return summary
+
+
+def build_iteration_comparison(
+    source: pd.DataFrame,
+    summaries: list[tuple[int, pd.DataFrame]],
+) -> pd.DataFrame:
+    """合并各轮标签和概率，并标记相邻轮次是否发生类别变化。"""
+    compare = source[[ID_COL, MONTH_COL, "row_key", "src_lbl", "src_conf"]].copy()
+    round_numbers: list[int] = []
+    for round_no, summary in summaries:
+        compare = compare.merge(summary, on="row_key", how="left", validate="one_to_one")
+        round_numbers.append(round_no)
+
+    change_columns: list[str] = []
+    for previous, current in zip(round_numbers, round_numbers[1:]):
+        column = f"chg_{previous}{current}"
+        compare[column] = compare[f"i{previous}_lbl"] != compare[f"i{current}_lbl"]
+        change_columns.append(column)
+    if change_columns:
+        compare["chg_cnt"] = compare[change_columns].sum(axis=1).astype(int)
+        compare["chg_any"] = compare["chg_cnt"] > 0
+    else:
+        compare["chg_cnt"] = 0
+        compare["chg_any"] = False
+    return compare
+
+
+def parse_args() -> argparse.Namespace:
+    def nonnegative_int(value: str) -> int:
+        try:
+            parsed = int(value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError("推送数量必须是整数。") from exc
+        if parsed < 0:
+            raise argparse.ArgumentTypeError("推送数量不能小于 0。")
+        return parsed
+
+    parser = argparse.ArgumentParser(description="迭代自训练与主动学习样本推送")
+    parser.add_argument(
+        "--query-size",
+        type=nonnegative_int,
+        default=None,
+        help="本次推送给人工核查的主动学习样本数；不填写时读取项目配置。",
+    )
+    return parser.parse_args()
+
+
+def main(query_size: int | None = None) -> None:
+    requested_size = (
+        int(CONFIG.get("active_learning", "query_size"))
+        if query_size is None
+        else int(query_size)
+    )
+    if requested_size < 0:
+        raise ValueError("主动学习推送数量不能小于 0。")
+
     errors = CONFIG.validate_for_self_training()
     if errors:
         raise FileNotFoundError(CONFIG.format_errors("迭代自训练输入不完整：", errors))
@@ -383,13 +913,19 @@ def main() -> None:
     source = clean_source(read_csv(CONFIG.threshold_result_csv))
     features = feature_columns(source)
     print(f"[特征] 使用 {len(features)} 个数值特征：{', '.join(features)}")
+    previous_champion_run, previous_champion_bundle = load_champion_bundle()
+    if previous_champion_run:
+        print(f"[冠军] 当前正式冠军：{previous_champion_run}")
+    else:
+        print("[冠军] 尚无正式冠军，本次候选完成后将建立首个冠军基线。")
 
     gold = load_gold_samples(source, features)
     gold_keys = set(gold["row_key"].tolist()) if not gold.empty else set()
+    gold_train, gold_validation = split_gold_samples(gold)
     train_pool = make_rule_pool(source, gold_keys)
-    if not gold.empty:
-        gold_train = gold[gold[MONTH_COL].isin(TRAIN_MONTHS)].copy()
-        train_pool = pd.concat([train_pool, gold_train], ignore_index=True)
+    if not gold_train.empty:
+        gold_train_months = gold_train[gold_train[MONTH_COL].isin(TRAIN_MONTHS)].copy()
+        train_pool = pd.concat([train_pool, gold_train_months], ignore_index=True)
 
     if train_pool.empty:
         raise ValueError("初始训练集为空，请降低 init_conf 或加入黄金样本。")
@@ -400,6 +936,8 @@ def main() -> None:
         "feature_count": int(len(features)),
         "features": features,
         "gold_rows": int(len(gold)),
+        "gold_train_rows": int(len(gold_train)),
+        "gold_validation_rows": int(len(gold_validation)),
         "train_months": TRAIN_MONTHS,
         "run_id": run_id,
         "run_dir": str(run_dir),
@@ -408,15 +946,16 @@ def main() -> None:
 
     prev_conf = float(cfg["init_conf"])
     pseudo_weights = list(cfg["pseudo_weights"])
-    final_model: Pipeline | None = None
-    final_balanced = pd.DataFrame()
+    iteration_summaries: list[tuple[int, pd.DataFrame]] = []
+    last_round_pred = pd.DataFrame()
+
+    # 先训练初始模型用于第一轮筛选。每轮接收伪标签后再训练一次结果模型；
+    # 该结果模型直接沿用到下一轮筛选，因此总训练次数与原流程相同。
+    print("[初始] 使用高置信规则样本和黄金训练样本建立第一轮筛选模型。")
+    current_model, current_balanced = fit_model(train_pool, features, 1)
 
     for round_no, current_conf in enumerate(cfg["iter_confs"], start=1):
-        print(f"[迭代 {round_no}] 训练模型，当前候选阈值区间：{current_conf} <= conf < {prev_conf}")
-        model, balanced = fit_model(train_pool, features, round_no)
-        final_model = model
-        final_balanced = balanced
-
+        print(f"[迭代 {round_no}] 当前候选阈值区间：{current_conf} <= conf < {prev_conf}")
         train_keys = set(train_pool["row_key"].tolist())
         candidate = source[
             source[MONTH_COL].isin(TRAIN_MONTHS)
@@ -429,7 +968,7 @@ def main() -> None:
         if candidate.empty:
             accepted = candidate
         else:
-            pred_candidate = predict_with_meta(model, candidate, features)
+            pred_candidate = predict_with_meta(current_model, candidate, features)
             pseudo_weight = pseudo_weights[min(round_no - 1, len(pseudo_weights) - 1)]
             accepted = append_pseudo_labels(pred_candidate, round_no, pseudo_weight)
             if not pred_candidate.empty:
@@ -441,6 +980,14 @@ def main() -> None:
         save_csv(accepted, run_dir / f"iter{round_no}_accepted.csv")
         save_csv(train_pool, run_dir / f"iter{round_no}_train.csv")
 
+        # 本轮结果必须反映“本轮新样本已经加入”后的模型，而不是加入前的筛选模型。
+        result_model, result_balanced = fit_model(train_pool, features, round_no + 1)
+        round_pred = predict_with_meta(result_model, source, features)
+        round_pred = mark_final_check(round_pred, set(train_pool["row_key"].tolist()))
+        save_csv(round_pred, run_dir / f"iter{round_no}_pred.csv")
+        iteration_summaries.append((round_no, make_iteration_summary(round_pred, round_no)))
+        last_round_pred = round_pred
+
         metrics["iterations"].append(
             {
                 "round": round_no,
@@ -449,31 +996,126 @@ def main() -> None:
                 "accepted_rows": int(len(accepted)),
                 "train_rows_after": int(len(train_pool)),
                 "train_distribution": source_distribution(train_pool),
-                "balanced_rows": int(len(balanced)),
-                "balanced_distribution": source_distribution(balanced),
+                # selector_* 是本轮接收伪标签所用模型；result_* 是本轮完成后的输出模型。
+                "balanced_rows": int(len(current_balanced)),
+                "balanced_distribution": source_distribution(current_balanced),
+                "selector_balanced_rows": int(len(current_balanced)),
+                "selector_balanced_distribution": source_distribution(current_balanced),
+                "result_balanced_rows": int(len(result_balanced)),
+                "result_balanced_distribution": source_distribution(result_balanced),
+                "prediction_file": f"iter{round_no}_pred.csv",
             }
         )
+        current_model = result_model
+        current_balanced = result_balanced
         prev_conf = float(current_conf)
 
-    print("[最终] 使用最终训练池重新训练模型并预测全量阈值分割结果。")
-    final_model, final_balanced = fit_model(train_pool, features, len(cfg["iter_confs"]) + 1)
-    final_pred = predict_with_meta(final_model, source, features)
-    final_pred = mark_final_check(final_pred, set(train_pool["row_key"].tolist()))
+    if last_round_pred.empty:
+        # 兼容人工把迭代阈值配置为空列表的情况。
+        last_round_pred = predict_with_meta(current_model, source, features)
+        last_round_pred = mark_final_check(
+            last_round_pred,
+            set(train_pool["row_key"].tolist()),
+        )
+
+    print("[最终] 复用最后一轮结果模型，生成最终输出和主动学习清单。")
+    final_model = current_model
+    final_balanced = current_balanced
+    final_pred = last_round_pred.copy()
+    final_pred = add_champion_drift(final_pred, previous_champion_bundle)
+    iter_compare = build_iteration_comparison(source, iteration_summaries)
+    al_pool = score_active_learning_pool(final_pred, train_pool, gold_keys)
+    al_pool, al_query = select_active_learning_query(al_pool, requested_size, features)
+    print(
+        f"[主动学习] 候选 {len(al_pool)} 条，请求推送 {requested_size} 条，"
+        f"本次实际推送 {len(al_query)} 条。"
+    )
+    champion_decision = decide_champion_promotion(
+        final_model,
+        features,
+        gold_validation,
+        previous_champion_run,
+        previous_champion_bundle,
+    )
+    if champion_decision["promoted"]:
+        print(f"[冠军] 本次候选晋级：{champion_decision['reason']}")
+    else:
+        print(
+            f"[冠军] 本次候选未晋级，继续使用 {previous_champion_run}："
+            f"{champion_decision['reason']}"
+        )
 
     save_csv(train_pool, run_dir / "iter_final_train.csv")
     save_csv(final_balanced, run_dir / "iter_final_balanced.csv")
     save_csv(final_pred, run_dir / "iter_final_pred.csv")
+    save_csv(iter_compare, run_dir / "iter_compare.csv")
     save_csv(final_pred.loc[final_pred["need_chk"]].copy(), run_dir / "iter_need_check.csv")
+    save_csv(al_pool, run_dir / "iter_al_pool.csv")
+    save_csv(al_query, run_dir / "iter_al_query.csv")
 
     metrics["final_train_rows"] = int(len(train_pool))
     metrics["final_train_distribution"] = source_distribution(train_pool)
     metrics["final_balanced_rows"] = int(len(final_balanced))
     metrics["final_balanced_distribution"] = source_distribution(final_balanced)
     metrics["need_check_rows"] = int(final_pred["need_chk"].sum())
+    metrics["active_learning"] = {
+        "requested_rows": requested_size,
+        "available_rows": int(len(al_pool)),
+        "query_rows": int(len(al_query)),
+        "weights": _active_learning_weights(include_drift="al_drift" in al_pool.columns),
+        "selection": {
+            "preselect_multiplier": int(
+                CONFIG.get("active_learning", "preselect_multiplier")
+            ),
+            "value_weight": float(
+                CONFIG.get("active_learning", "select_value_weight")
+            ),
+            "diversity_weight": float(
+                CONFIG.get("active_learning", "select_diversity_weight")
+            ),
+            "group_weight": float(
+                CONFIG.get("active_learning", "select_group_weight")
+            ),
+            "diversity_query_cap": int(
+                CONFIG.get("active_learning", "diversity_query_cap")
+            ),
+            "diversity_candidate_cap": int(
+                CONFIG.get("active_learning", "diversity_candidate_cap")
+            ),
+        },
+        "train_months_only": TRAIN_MONTHS,
+    }
+    metrics["champion"] = champion_decision
     save_artifacts(final_model, features, metrics, run_dir)
+    (run_dir / "champion_eval.json").write_text(
+        json.dumps(champion_decision, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    if champion_decision["promoted"]:
+        (CONFIG.iter_selftrain_dir / "champion_run.txt").write_text(
+            run_dir.name,
+            encoding="utf-8",
+        )
+        active_champion = run_dir.name
+    else:
+        active_champion = previous_champion_run
+    (CONFIG.iter_selftrain_dir / "champion_status.json").write_text(
+        json.dumps(
+            {
+                "active_champion": active_champion,
+                "latest_candidate": run_dir.name,
+                "promoted": bool(champion_decision["promoted"]),
+                "reason": champion_decision["reason"],
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
     (CONFIG.iter_selftrain_dir / "latest_run.txt").write_text(run_dir.name, encoding="utf-8")
     print(f"[完成] 迭代自训练结果目录：{run_dir}")
 
 
 if __name__ == "__main__":
-    main()
+    args = parse_args()
+    main(query_size=args.query_size)

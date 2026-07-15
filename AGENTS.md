@@ -115,7 +115,7 @@ smooth_seq = 0002222
 | mean | `mn` |
 | median / media / med | `md` |
 | cv | `cv` |
-| q05 / q10 / q90 / q95 | 保留 |
+| q05 / q10 / q90 / q95 | 去掉 `q`，写为 `05` / `10` / `90` / `95` |
 | NDVI | `NDV` |
 | GCVI | `GCV` |
 | SAVI | `SAV` |
@@ -124,7 +124,7 @@ smooth_seq = 0002222
 | GLCM_Correlation | `GLCcor` |
 | LBP_Variance | `LBPvar` |
 
-例如，原始含义 `NDVI_mean` 写入表格时应缩写为 `NDV_mn`；原始含义 `GLCM_Contrast` 应缩写为 `GLCcon`。如果缩写后仍可能与已有字段重名，应优先调整月份、类别或统计量后缀，而不是改变上表中固定缩写的含义。
+例如，原始含义 `NDVI_mean` 写入表格时应缩写为 `NDV_mn`，`NDVI_q10` 应写为 `NDV_10`（宽表紧凑名为 `NDV10`）；原始含义 `GLCM_Contrast` 应缩写为 `GLCcon`。如果缩写后仍可能与已有字段重名，应优先调整月份、类别或统计量后缀，而不是改变上表中固定缩写的含义。
 
 修正版指数流程还会输出下列质量元数据，它们用于降权和人工核查，不计入固定的 38 维业务特征：
 
@@ -215,8 +215,9 @@ $env:NONAGRI_ST_GOLD_WEIGHT="3.0"
 2. `index_calcu_nonAgri\extract_texture_nonAgri.py`：提取纹理相关指标。
 3. `index_calcu_nonAgri\build_csv.py`：汇总前面步骤结果，生成时序宽表 CSV、固定 38 维 3D 张量 NPY、质量矩阵 NPY 和字段版本清单。
 4. `index_calcu_nonAgri\build_long_csv.py`：汇总前面步骤结果，生成逐地块、逐月份的长表 CSV；月份字段统一为 `month`，缺失特征保留 NaN。
-5. `03_iter_self_training.py`：当前主线训练脚本，读取 `data\raw\阈值分割结果.csv` 和 `data\sample\Gold_Samples.csv`，进行迭代自训练、均衡采样、全量预测和人工核查样本输出。
-6. `02_train_rf.py`：旧版单次随机森林训练脚本，主要用于对照实验或兼容旧流程；如继续使用，仍应保留月度概率、原始标签和后处理所需字段。
+5. `index_calcu_nonAgri\run_index_pipeline.py`：指数序列统一入口，复用共享影像缓存，并按 `--shp + --version` 隔离不同地块版本的全部输出。
+6. `03_iter_self_training.py`：当前主线训练脚本，读取 `data\raw\阈值分割结果.csv` 和 `data\sample\Gold_Samples.csv`，进行迭代自训练、均衡采样、全量预测和人工核查样本输出。
+7. `02_train_rf.py`：旧版单次随机森林训练脚本，主要用于对照实验或兼容旧流程；如继续使用，仍应保留月度概率、原始标签和后处理所需字段。
 
 当前推荐的模型迭代流程：
 
@@ -247,17 +248,17 @@ data\out\iter_selftrain\run_003
 请在当前移动固态硬盘中的项目根目录下运行。真实使用中，这块硬盘插到不同电脑后盘符可能变成 `E:`、`F:` 或其他盘符，因此不要把运行命令或代码路径写死为某一个固定盘符。先进入当前实际盘符下的项目目录，例如 `<当前盘符>:\nonAgri_calcu_Index`：
 
 ```powershell
+conda activate nonAgri
 python project_config.py
-python index_calcu_nonAgri\fenqutongji_nonAgri.py
-python index_calcu_nonAgri\extract_texture_nonAgri.py
-python index_calcu_nonAgri\build_csv.py
-python index_calcu_nonAgri\build_long_csv.py
+python index_calcu_nonAgri\run_index_pipeline.py --shp shp\index\dk.shp --version index_dk_v1
 ```
+
+统一入口会复用仅依赖原始影像的月度镶嵌，并把每套 shp 的光学特征、纹理特征、长表、宽表、张量和质量矩阵写入独立版本目录。旧的四个分步脚本继续保留用于兼容和排错，但新任务默认使用 `run_index_pipeline.py`。详细操作见根目录 `指数序列模块使用指南.md`。
 
 如果需要临时指定地块矢量文件，可以在 PowerShell 中设置环境变量：
 
 ```powershell
-$env:NONAGRI_PARCEL_SHP="E:\test\shp\huocheng_dk_260605.shp"
+$env:NONAGRI_PARCEL_SHP="shp\index\dk.shp"
 ```
 
 ## 路径与数据约定
@@ -267,17 +268,13 @@ $env:NONAGRI_PARCEL_SHP="E:\test\shp\huocheng_dk_260605.shp"
 - `project_config.py` 会读取自身所在目录，得到当前项目盘符 `project_drive`，再自动拼出同盘符的 `test` 数据目录。
 - 主要代码目录：`<项目根目录>\index_calcu_nonAgri`
 - 默认输出根目录：`<项目根目录>\out_nonAgri`
-- 修正版特征默认输出目录：`<项目根目录>\out_nonAgri\v2_corrected`。旧版 `out_nonAgri` 根目录中的结果保留用于对照，不覆盖、不批量删除。
-- 修正版中间过程输出通常放在：`<项目根目录>\out_nonAgri\v2_corrected\process`
+- 共享影像中间结果目录：`<项目根目录>\out_nonAgri\v2_corrected\process`。这里只放与 shp 无关的单景指数、月度镶嵌和缓存清单。
+- SHP 版本结果目录：`<项目根目录>\out_nonAgri\index_runs\<版本名>`。不同 shp 或边界版本不得共用版本名。
 - GF-1 原始影像默认从项目当前盘符下的 `<当前盘符>:\test\date\raw` 读取，不会复制到本项目目录。例如项目当前在 `F:\nonAgri_calcu_Index`，就读取 `F:\test\date\raw`；换电脑后如果项目变成 `E:\nonAgri_calcu_Index`，就自动读取 `E:\test\date\raw`。
-- 地块 shp 默认使用项目当前盘符下的 `<当前盘符>:\test\shp\huocheng_dk_260605.shp`。需要长期修改路径或文件名时，编辑 `project_config.py` 顶部的 `MANUAL_PARCEL_SHP`；写成 `test\shp\文件名.shp` 这类相对路径可自动适配移动硬盘盘符变化。临时切换时可用 `NONAGRI_PARCEL_SHP` 覆盖。
-- 宽表默认输出：`<项目根目录>\out_nonAgri\v2_corrected\Dynamic_TimeSeries_WideTable_Mutation.csv`
-- 长表默认输出：`<项目根目录>\out_nonAgri\v2_corrected\Dynamic_TimeSeries_LongTable.csv`
-- 张量默认输出：`<项目根目录>\out_nonAgri\v2_corrected\Dynamic_TimeSeries_Tensor.npy`
-- 地块-月份质量矩阵默认输出：`<项目根目录>\out_nonAgri\v2_corrected\Dynamic_TimeSeries_Quality.npy`
-- 特征版本与字段清单默认输出：`<项目根目录>\out_nonAgri\v2_corrected\feature_manifest.json`
+- 地块 shp 默认使用项目内的 `<项目根目录>\shp\index\dk.shp`。所有地块矢量及 `.dbf/.shx/.prj` 等同名配套文件都必须保存在项目 `shp` 目录内；命令行使用 `--shp shp\子目录\文件.shp` 切换。
+- 每个版本的宽表、长表、张量、质量矩阵、`feature_manifest.json` 和 `run_manifest.json` 都写入对应的 `out_nonAgri\index_runs\<版本名>`。
 
-输入数据、输出目录、矢量文件位置等应通过 `project_config.py` 或环境变量控制。除非用户明确要求，不要把本机临时路径直接写死到多个脚本中。若某台电脑的数据没有放在同盘符的 `test` 目录下，应优先临时设置 `NONAGRI_TEST_ROOT`、`NONAGRI_RAW_DIR` 或 `NONAGRI_PARCEL_SHP`，而不是修改多个脚本里的路径。
+输入数据、输出目录、矢量文件位置等应通过 `project_config.py`、统一入口参数或环境变量控制。除非用户明确要求，不要把本机临时路径直接写死到多个脚本中。若某台电脑的原始影像没有放在同盘符的 `test` 目录下，应优先临时设置 `NONAGRI_TEST_ROOT` 或 `NONAGRI_RAW_DIR`。地块 shp 应先复制到项目本地 `shp` 目录，再通过 `--shp` 选择。
 
 `build_csv.py` 和 `build_long_csv.py` 优先使用 `feature_wide_csv`、`feature_long_csv`、`feature_tensor_npy`、`feature_quality_npy` 等集中配置。可用 `NONAGRI_FEATURE_DIR` 临时指定修正版特征目录。实际部署时应同步最新版 `project_config.py`，避免不同脚本读到不一致的路径配置。
 
@@ -328,7 +325,7 @@ Remove-Item "C:\path\to\file.txt"
 可使用的基础检查命令：
 
 ```powershell
-python -m py_compile project_config.py 03_iter_self_training.py 02_train_rf.py index_calcu_nonAgri\feature_schema.py index_calcu_nonAgri\fenqutongji_nonAgri.py index_calcu_nonAgri\extract_texture_nonAgri.py index_calcu_nonAgri\build_csv.py
+python -m py_compile project_config.py 03_iter_self_training.py 02_train_rf.py index_calcu_nonAgri\feature_schema.py index_calcu_nonAgri\index_run_context.py index_calcu_nonAgri\run_index_pipeline.py index_calcu_nonAgri\fenqutongji_nonAgri.py index_calcu_nonAgri\extract_texture_nonAgri.py index_calcu_nonAgri\build_csv.py
 python -m py_compile index_calcu_nonAgri\build_long_csv.py
 ```
 

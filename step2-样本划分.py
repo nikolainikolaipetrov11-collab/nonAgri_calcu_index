@@ -1,11 +1,26 @@
 import pandas as pd
 import time
-import os
-import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from project_config import CONFIG  # noqa: E402
+
+# ============================================================================
+# 手动配置区
+# 路径建议统一使用 /，例如 Path("out_nonAgri/v2_corrected/文件.csv")。
+# 请勿在普通字符串中直接写 \v、\t 等反斜杠组合，它们会被 Python 当成转义字符。
+# ============================================================================
+INPUT_CSV = Path("data/raw/Export_Output_LongFormat.csv")
+TRAIN_CSV = Path("data/sample/Train_LongFormat_HighConf.csv")
+VAL_CSV = Path("data/sample/Test_LongFormat_LowConf.csv")
+CONF_THRESHOLD = 0.8  # conf >= 该值进入训练集，其余进入低置信样本集。
+
+
+def resolve_manual_path(path: Path) -> Path:
+    """将手动填写的相对路径定位到脚本目录；绝对路径保持不变。"""
+    path = path.expanduser()
+    if path.is_absolute():
+        return path
+    return Path(__file__).resolve().parent / path
+
 
 def split_machine_learning_datasets(csv_input_path, train_output_path, val_output_path, conf_threshold=0.8):
     """
@@ -18,7 +33,7 @@ def split_machine_learning_datasets(csv_input_path, train_output_path, val_outpu
     start_time = time.time()
 
     # 1. 前置安全检查
-    if not os.path.exists(csv_input_path):
+    if not Path(csv_input_path).exists():
         print(f"[错误] 找不到文件: {csv_input_path}")
         return
 
@@ -110,16 +125,9 @@ def split_machine_learning_datasets(csv_input_path, train_output_path, val_outpu
 # 启动控制台
 # ==========================================
 if __name__ == "__main__":
-    CONFIG.ensure_runtime_dirs()
-
-    # 输入：指向 step1 从 Export_Output.csv 转换出来的【长表】特征台账。
-    INPUT_CSV = CONFIG.raw_export_long_csv
-
-    # 输出 1：训练集-确定非农
-    TRAIN_CSV = CONFIG.train_long_csv
-
-    # 输出 2：测试集-疑似非农
-    VAL_CSV = CONFIG.test_long_csv
-
-    # 执行拆分任务 (严格分水岭: 0.8)
-    split_machine_learning_datasets(INPUT_CSV, TRAIN_CSV, VAL_CSV, conf_threshold=0.8)
+    split_machine_learning_datasets(
+        resolve_manual_path(INPUT_CSV),
+        resolve_manual_path(TRAIN_CSV),
+        resolve_manual_path(VAL_CSV),
+        conf_threshold=CONF_THRESHOLD,
+    )

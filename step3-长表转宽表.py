@@ -1,85 +1,37 @@
 """把逐月长表转换回宽表。
 
-默认输入：
-    data/sample/Train_LongFormat_HighConf.csv
-
-默认输出：
-    data/out/Train_LongFormat_HighConf_WideFormat.csv
-
-手动指定路径示例：
-    python step3-长表转宽表.py --input data/sample/Train_LongFormat_HighConf.csv --output data/out
-    python step3-长表转宽表.py --input data/sample/Train_LongFormat_HighConf.csv --output data/out/train_wide.csv
-
-也可以用环境变量指定：
-    NONAGRI_LONG_TO_WIDE_INPUT
-    NONAGRI_LONG_TO_WIDE_OUTPUT
+输入、输出和月份均在代码开头的“手动配置区”中设置。
 """
 from __future__ import annotations
 
-import argparse
-import os
-import sys
 import time
 from pathlib import Path
 
 import pandas as pd
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from project_config import CONFIG  # noqa: E402
+
+# ============================================================================
+# 手动配置区
+# ============================================================================
+INPUT_CSV = Path("out_nonAgri\v2_corrected\Dynamic_TimeSeries_LongTable.csv")
+OUTPUT_CSV = Path("data/out/Train_LongFormat_HighConf_WideFormat.csv")
+MONTHS = [4, 5, 6, 7, 8, 9, 10]
 
 
 ID_CANDIDATES = ["FID", "OBJECTID", "parcel_id"]
 REQUIRED_COLUMNS = ["parcel_id", "month"]
 
 
-def parse_args() -> argparse.Namespace:
-    default_input = Path(os.environ.get("NONAGRI_LONG_TO_WIDE_INPUT", CONFIG.train_long_csv))
-    default_output = Path(
-        os.environ.get(
-            "NONAGRI_LONG_TO_WIDE_OUTPUT",
-            CONFIG.prediction_out_dir / "Train_LongFormat_HighConf_WideFormat.csv",
-        )
-    )
-
-    parser = argparse.ArgumentParser(description="将逐地块逐月份长表转换为一行一个地块的宽表。")
-    parser.add_argument(
-        "--input",
-        default=default_input,
-        type=Path,
-        help="长表 CSV 输入路径，默认读取 data/sample/Train_LongFormat_HighConf.csv。",
-    )
-    parser.add_argument(
-        "--output",
-        default=default_output,
-        type=Path,
-        help="宽表 CSV 输出路径；可以是完整 CSV 文件，也可以是输出目录。",
-    )
-    parser.add_argument(
-        "--months",
-        default=",".join(str(month) for month in CONFIG.get("processing", "full_months")),
-        help="需要展开的月份，例如 4,5,6,7,8,9,10。默认使用项目配置中的 4-10 月。",
-    )
-    return parser.parse_args()
-
-
-def parse_months(month_text: str) -> list[int]:
-    months: list[int] = []
-    for raw_item in month_text.split(","):
-        item = raw_item.strip()
-        if not item:
-            continue
-        try:
-            months.append(int(item))
-        except ValueError as exc:
-            raise ValueError(f"月份参数无法识别：{item}") from exc
-
-    if not months:
-        raise ValueError("月份列表为空，请用 --months 指定，例如 4,5,6,7,8,9,10。")
-    return months
+def resolve_manual_path(path: Path) -> Path:
+    """将手动填写的相对路径定位到脚本目录；绝对路径保持不变。"""
+    path = path.expanduser()
+    if path.is_absolute():
+        return path
+    return Path(__file__).resolve().parent / path
 
 
 def resolve_output_path(input_path: Path, output_path: Path) -> Path:
-    """支持把 --output 写成目录；目录模式下自动根据输入文件名生成宽表文件名。"""
+    """支持把 OUTPUT_CSV 写成目录；目录模式下自动生成宽表文件名。"""
     output_path = output_path.expanduser()
     if output_path.suffix.lower() == ".csv":
         return output_path.resolve()
@@ -206,10 +158,13 @@ def long_to_wide_csv(input_path: Path, output_path: Path, months: list[int]) -> 
 
 
 def main() -> None:
-    args = parse_args()
-    months = parse_months(args.months)
-    CONFIG.ensure_runtime_dirs()
-    long_to_wide_csv(args.input, args.output, months)
+    if not MONTHS:
+        raise ValueError("手动配置区中的 MONTHS 不能为空。")
+    long_to_wide_csv(
+        resolve_manual_path(INPUT_CSV),
+        resolve_manual_path(OUTPUT_CSV),
+        [int(month) for month in MONTHS],
+    )
 
 
 if __name__ == "__main__":

@@ -32,6 +32,7 @@ out_nonAgri/
 
 # 常见的数据输入、中间处理、输出目录。若以后需要提交示例数据，
 # 建议新建 small_sample/ 之类的小目录并手动 git add。
+shp/
 data/
 raw/
 process/

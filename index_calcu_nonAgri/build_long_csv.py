@@ -48,10 +48,11 @@ def normalize_parcel_id(df: pd.DataFrame, source_path: Path) -> pd.DataFrame:
     return df.drop_duplicates(subset=["parcel_id"], keep="first")
 
 
-def read_month_table(month: int) -> pd.DataFrame | None:
+def read_month_table(month: int, input_dir: Path | None = None) -> pd.DataFrame | None:
     """读取一个月并计算质量分；缺失特征保持 NaN。"""
-    optical_csv = OUT_DIR / f"Optical_Features_out_{month}.csv"
-    texture_csv = OUT_DIR / f"Texture_Features_out_{month}.csv"
+    source_dir = Path(input_dir or OUT_DIR)
+    optical_csv = source_dir / f"Optical_Features_out_{month}.csv"
+    texture_csv = source_dir / f"Texture_Features_out_{month}.csv"
 
     if not optical_csv.exists():
         logging.warning(f"[-] Missing optical CSV for month {month}: {optical_csv}")
@@ -106,23 +107,32 @@ def read_month_table(month: int) -> pd.DataFrame | None:
     return df_month[["parcel_id", "month", *QUALITY_FIELDS, *FEATURE_ORDER]]
 
 
-def build_long_csv() -> Path:
+def build_long_csv(input_dir=None, output_csv=None, months=None) -> Path:
     """汇总完整 4-10 月；整月缺失时生成带 qa_flag=16 的 NaN 记录。"""
+    source_dir = Path(input_dir or OUT_DIR)
+    run_months = [int(month) for month in (months or FULL_MONTHS)]
+    if output_csv is not None:
+        destination = Path(output_csv)
+    elif input_dir is not None:
+        destination = source_dir / "Dynamic_TimeSeries_LongTable.csv"
+    else:
+        destination = OUTPUT_CSV
+
     logging.info("=" * 70)
     logging.info("正在构建非农化 v2 逐地块逐月份长表...")
-    logging.info(f"输入目录: {OUT_DIR}")
+    logging.info(f"输入目录: {source_dir}")
 
     month_tables: dict[int, pd.DataFrame] = {}
 
-    for month in FULL_MONTHS:
-        df_month = read_month_table(int(month))
+    for month in run_months:
+        df_month = read_month_table(int(month), source_dir)
         if df_month is not None:
             month_tables[int(month)] = df_month
             logging.info(f"[+] 月份 {month}: {len(df_month)} 行")
 
     if not month_tables:
         raise FileNotFoundError(
-            f"No monthly Optical_Features_out_*.csv files were found in {OUT_DIR}"
+            f"No monthly Optical_Features_out_*.csv files were found in {source_dir}"
         )
 
     parcel_ids = sorted(
@@ -132,7 +142,7 @@ def build_long_csv() -> Path:
     base_ids = pd.DataFrame({"parcel_id": parcel_ids})
     aligned_tables = []
     final_columns = ["parcel_id", "month", *QUALITY_FIELDS, *FEATURE_ORDER]
-    for month in FULL_MONTHS:
+    for month in run_months:
         if month in month_tables:
             aligned = base_ids.merge(month_tables[month], on="parcel_id", how="left")
             missing_rows = aligned["month"].isna()
@@ -156,15 +166,15 @@ def build_long_csv() -> Path:
     if long_names:
         raise ValueError(f"输出字段超过 10 字符：{long_names}")
 
-    OUTPUT_CSV.parent.mkdir(parents=True, exist_ok=True)
-    long_df.to_csv(OUTPUT_CSV, index=False, encoding="utf-8-sig")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    long_df.to_csv(destination, index=False, encoding="utf-8-sig")
 
     logging.info("-" * 70)
-    logging.info(f"[完成] 输出 CSV: {OUTPUT_CSV}")
+    logging.info(f"[完成] 输出 CSV: {destination}")
     logging.info(f"[完成] {len(long_df)} 行，固定 38 维特征 + {len(QUALITY_FIELDS)} 个质量字段")
     logging.info("[完成] 缺失特征保留 NaN，所有字段名均不超过 10 字符。")
     logging.info("=" * 70)
-    return OUTPUT_CSV
+    return destination
 
 
 if __name__ == "__main__":

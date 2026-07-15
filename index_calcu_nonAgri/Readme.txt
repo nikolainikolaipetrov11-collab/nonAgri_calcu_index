@@ -1,31 +1,36 @@
 非农化 GF-1 指数计算 v2 使用说明
 =================================
 
-运行顺序：
+推荐运行方式：
 
-1. python project_config.py
-2. python index_calcu_nonAgri\fenqutongji_nonAgri.py
-3. python index_calcu_nonAgri\extract_texture_nonAgri.py
-4. python index_calcu_nonAgri\build_csv.py
-5. python index_calcu_nonAgri\build_long_csv.py
+1. conda activate nonAgri
+2. python project_config.py
+3. python index_calcu_nonAgri\run_index_pipeline.py --shp shp\index\dk.shp --version index_dk_v1
+
+统一入口会自动完成光学指数、纹理、长表、宽表、张量和质量矩阵。详细用法见项目根目录：
+
+指数序列模块使用指南.md
 
 手动修改分区统计 shp：
 
 打开项目根目录中的 project_config.py，只修改顶部这一行引号内的内容：
 
-MANUAL_PARCEL_SHP = r"test\shp\huocheng_dk_260605.shp"
+MANUAL_PARCEL_SHP = r"shp\index\dk.shp"
 
-- shp 与项目位于同一块移动硬盘时，建议填写从盘符根目录开始的相对路径，不要写盘符。例如改为 r"test\shp\new_parcel.shp"。移动硬盘盘符从 F: 变成 E: 后仍能自动定位。
-- shp 位于其他磁盘时，可以填写完整路径，例如 r"D:\vector\new_parcel.shp"。
+- 所有 shp 必须复制到项目根目录的 shp 文件夹内；相对路径按项目根目录解析。例如 r"shp\survey_2026\new_parcel.shp"。
 - 路径和文件名均可修改，但必须指向 .shp 文件；同目录下配套的 .dbf、.shx、.prj 等文件也应保留。
-- 临时使用其他 shp 时，仍可设置 NONAGRI_PARCEL_SHP；环境变量会优先于上述手动配置。
-- 修改后先运行 python project_config.py，检查输出中的 parcel_shp 是否正确，再运行指数和纹理脚本。
+- 计算不同 shp 时推荐使用统一入口的 --shp 和 --version，不必反复修改 project_config.py。
+- 修改默认值后先运行 python project_config.py，检查输出中的 parcel_shp 是否正确。
 
-默认输出位置：
+共享影像中间结果位置：
 
-out_nonAgri\v2_corrected
+out_nonAgri\v2_corrected\process
 
-旧版 out_nonAgri 根目录中的 CSV/NPY 不会被覆盖。v2_corrected 中主要文件包括：
+每个 shp 版本的输出位置：
+
+out_nonAgri\index_runs\<版本名>
+
+旧版 out_nonAgri 根目录和 v2_corrected 中已有的 CSV/NPY 不会被删除。每个版本目录主要包括：
 
 - Dynamic_TimeSeries_WideTable_Mutation.csv：宽表，保留原始 NaN 和相邻月份差分。
 - Dynamic_TimeSeries_LongTable.csv：逐地块逐月份长表，月份字段固定为 month。

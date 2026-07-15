@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 
-CALC_VERSION = "2.0.0"
+CALC_VERSION = "2.0.1"
 
 INDEX_PREFIXES = {
     "NDVI": "NDV",
@@ -26,10 +26,11 @@ STAT_SUFFIXES = {
     "mean": "mn",
     "median": "md",
     "cv": "cv",
-    "q05": "q05",
-    "q10": "q10",
-    "q90": "q90",
-    "q95": "q95",
+    # 分位数表头不保留 q：例如 NDVI 第 10 分位数写为 NDV_10，宽表写为 NDV10_M4。
+    "q05": "05",
+    "q10": "10",
+    "q90": "90",
+    "q95": "95",
 }
 
 VEGETATION_INDICES = ["NDVI", "EVI", "GCVI", "SAVI"]
@@ -71,6 +72,13 @@ for _index_name in VEGETATION_INDICES:
 for _index_name in NON_VEGETATION_INDICES:
     for _statistic in ["mean", "median", "cv", "q90", "q95"]:
         LEGACY_TO_SHORT[f"{_index_name}_{_statistic}"] = short_feature_name(_index_name, _statistic)
+
+# 兼容读取旧版中间表的 NDV_q10、UBI_q95 等字段；新版输出一律不再带 q。
+for _index_name in INDEX_NAMES:
+    _statistics = ["q05", "q10"] if _index_name in VEGETATION_INDICES else ["q90", "q95"]
+    for _statistic in _statistics:
+        _old_short = f"{INDEX_PREFIXES[_index_name]}_{_statistic}"
+        LEGACY_TO_SHORT[_old_short] = short_feature_name(_index_name, _statistic)
 LEGACY_TO_SHORT.update(
     {
         "GLCM_Contrast": "GLCcon",
@@ -123,9 +131,9 @@ def monthly_field_name(field_name: str, month: int) -> str:
 def delta_field_name(kind: str, previous_month: int, current_month: int) -> str:
     """生成相邻月份差分字段名；月份统一补成两位，含义稳定且不会超长。"""
     prefixes = {
-        "ubi_q95": "dU95",
-        "ndw_q95": "dW95",
-        "ndv_q05": "dV05",
+        "ubi_95": "dU95",
+        "ndw_95": "dW95",
+        "ndv_05": "dV05",
         "glc_con": "dGC",
     }
     if kind not in prefixes:

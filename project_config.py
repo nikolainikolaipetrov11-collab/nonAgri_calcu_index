@@ -11,12 +11,11 @@ from typing import Any
 
 
 # ==================== 用户手动配置区 ====================
-# 分区统计使用的地块 shp。这里只需要修改引号中的“路径 + 文件名”。
-# 写相对路径时，会自动使用项目当前所在移动硬盘的盘符，例如：
-#   r"test\shp\new_parcel.shp" -> F:\test\shp\new_parcel.shp（项目在 F: 盘时）
-# 也可以填写完整绝对路径，例如：r"D:\vector\new_parcel.shp"。
+# 分区统计使用的地块 shp。相对路径统一按“项目根目录”解析，确保所有 shp
+# 都随项目一起保存在本地 shp 目录中，移动硬盘盘符变化后无需修改。
+# 例如 r"shp\index\dk.shp" 会解析为 <项目根目录>\shp\index\dk.shp。
 # 临时设置的 NONAGRI_PARCEL_SHP 环境变量优先级更高，不会改动这里的长期配置。
-MANUAL_PARCEL_SHP = r"test\shp\dk.shp"
+MANUAL_PARCEL_SHP = r"shp\index\dk.shp"
 
 
 def _env_path(name: str, default: Path) -> Path:
@@ -97,6 +96,8 @@ class ProjectConfig:
     def __init__(self) -> None:
         self.project_root = Path(__file__).resolve().parent
         self.project_drive = self.project_root.drive
+        # 除 GF-1 原始影像外，地块矢量统一放在项目内，方便移动硬盘整体迁移。
+        self.shp_root = (self.project_root / "shp").resolve()
 
         default_test_root = _same_drive_path(self.project_root, "test")
         self.test_root = _env_path("NONAGRI_TEST_ROOT", default_test_root)
@@ -115,6 +116,11 @@ class ProjectConfig:
         self.date_process_dir = _env_path(
             "NONAGRI_PROCESS_DIR",
             self.feature_calc_dir / "process",
+        )
+        # 共享镶嵌只依赖原始影像；不同 shp 的地块统计结果写入独立版本目录。
+        self.index_runs_dir = _env_path(
+            "NONAGRI_INDEX_RUNS_DIR",
+            self.date_out_non_agri_dir / "index_runs",
         )
 
         self.raw_data_dir = _env_path("NONAGRI_RAW_DATA_DIR", self.project_root / "data" / "raw")
@@ -230,29 +236,58 @@ class ProjectConfig:
                 "balance_majority_ratio": _env_int("NONAGRI_ST_BAL_MAJORITY_RATIO", 8),
                 "balance_max_per_group": _env_int("NONAGRI_ST_BAL_MAX_PER_GROUP", 3000),
             },
+            "active_learning": {
+                # 每次主动推送给人工核查的样本数；也可用命令行 --query-size 临时覆盖。
+                "query_size": _env_int("NONAGRI_AL_QUERY_SIZE", 20),
+                # 评分同时考虑模型不确定性、规则/模型冲突、稀缺类别和影像可判读质量。
+                # 权重不要求手工加和为 1，脚本运行时会自动归一化。
+                "entropy_weight": _env_float("NONAGRI_AL_ENTROPY_W", 0.35),
+                "margin_weight": _env_float("NONAGRI_AL_MARGIN_W", 0.20),
+                "conflict_weight": _env_float("NONAGRI_AL_CONFLICT_W", 0.20),
+                "rarity_weight": _env_float("NONAGRI_AL_RARITY_W", 0.15),
+                "quality_weight": _env_float("NONAGRI_AL_QUALITY_W", 0.10),
+                # 有上一冠军模型时，用新旧模型分歧发现预测不稳定、值得核查的样本。
+                "drift_weight": _env_float("NONAGRI_AL_DRIFT_W", 0.15),
+                # 先从高价值样本中扩大候选范围，再做特征去相似和月-类别覆盖。
+                "preselect_multiplier": _env_int("NONAGRI_AL_PRESELECT", 5),
+                "select_value_weight": _env_float("NONAGRI_AL_SELECT_VALUE_W", 0.65),
+                "select_diversity_weight": _env_float("NONAGRI_AL_SELECT_DIVERSITY_W", 0.20),
+                "select_group_weight": _env_float("NONAGRI_AL_SELECT_GROUP_W", 0.15),
+                # 防止人工一次请求数千条时，逐点去相似计算随 N 平方增长。
+                "diversity_query_cap": _env_int("NONAGRI_AL_DIVERSE_CAP", 1000),
+                "diversity_candidate_cap": _env_int("NONAGRI_AL_CANDIDATE_CAP", 5000),
+            },
+            "champion": {
+                # 黄金样本按 parcel_id 稳定划分，避免同一地块跨月份泄漏到训练和验证两侧。
+                "validation_ratio": _env_float("NONAGRI_CHAMP_VAL_RATIO", 0.20),
+                "min_validation_rows": _env_int("NONAGRI_CHAMP_MIN_VAL", 40),
+                "min_validation_per_class": _env_int("NONAGRI_CHAMP_MIN_CLASS", 3),
+                "min_macro_f1_gain": _env_float("NONAGRI_CHAMP_MACRO_GAIN", 0.005),
+                "min_minority_recall_gain": _env_float("NONAGRI_CHAMP_MINORITY_GAIN", 0.01),
+                "max_macro_f1_drop": _env_float("NONAGRI_CHAMP_MAX_MACRO_DROP", 0.002),
+                "max_minority_recall_drop": _env_float("NONAGRI_CHAMP_MAX_RECALL_DROP", 0.02),
+                "max_log_loss_rise": _env_float("NONAGRI_CHAMP_MAX_LOSS_RISE", 0.01),
+            },
         }
 
     def _detect_parcel_shp(self) -> Path:
-        """确定分区统计 shp，优先级为环境变量、手动配置、自动候选路径。"""
+        """确定分区统计 shp；相对路径始终按项目根目录解析。"""
         env_value = os.environ.get("NONAGRI_PARCEL_SHP")
         if env_value:
-            return Path(env_value).expanduser().resolve()
+            env_path = Path(env_value).expanduser()
+            return (env_path if env_path.is_absolute() else self.project_root / env_path).resolve()
 
         manual_value = MANUAL_PARCEL_SHP.strip()
         if manual_value:
             manual_path = Path(manual_value).expanduser()
             if manual_path.is_absolute():
                 return manual_path.resolve()
-            # 相对路径按移动硬盘根目录解析，项目盘符变化后无需再次改配置。
-            return _same_drive_path(self.project_root, *manual_path.parts).resolve()
+            return (self.project_root / manual_path).resolve()
 
         candidates = [
-            self.test_root / "shp" / "dk.shp",
-            self.date_root / "parcel.shp",
-            self.test_root / "shp" / "parcel.shp",
-            self.date_root / "shp" / "parcel.shp",
-            self.date_root / "vector" / "parcel.shp",
-            self.project_root / "data" / "parcel.shp",
+            self.shp_root / "index" / "dk.shp",
+            self.shp_root / "dk.shp",
+            self.shp_root / "index" / "parcel.shp",
         ]
         for candidate in candidates:
             if candidate.exists():
@@ -267,6 +302,9 @@ class ProjectConfig:
         self.date_out_non_agri_dir.mkdir(parents=True, exist_ok=True)
         self.feature_calc_dir.mkdir(parents=True, exist_ok=True)
         self.date_process_dir.mkdir(parents=True, exist_ok=True)
+        self.shp_root.mkdir(parents=True, exist_ok=True)
+        (self.shp_root / "index").mkdir(parents=True, exist_ok=True)
+        self.index_runs_dir.mkdir(parents=True, exist_ok=True)
         self.raw_data_dir.mkdir(parents=True, exist_ok=True)
         self.sample_dir.mkdir(parents=True, exist_ok=True)
         self.prediction_out_dir.mkdir(parents=True, exist_ok=True)
@@ -316,6 +354,24 @@ class ProjectConfig:
             )
         elif self.parcel_shp.suffix.lower() != ".shp":
             errors.append(f"地块矢量文件必须是 .shp：{self.parcel_shp}")
+        else:
+            try:
+                self.parcel_shp.resolve().relative_to(self.shp_root)
+            except ValueError:
+                errors.append(
+                    "地块矢量必须位于项目本地 shp 目录中："
+                    f"{self.shp_root}；当前为 {self.parcel_shp}"
+                )
+
+            # Shapefile 是一组同名文件，缺少属性表、索引或坐标系都会导致结果不可追溯。
+            required_sidecars = [".dbf", ".shx", ".prj"]
+            missing_sidecars = [
+                str(self.parcel_shp.with_suffix(suffix))
+                for suffix in required_sidecars
+                if not self.parcel_shp.with_suffix(suffix).exists()
+            ]
+            if missing_sidecars:
+                errors.append(f"地块矢量缺少配套文件：{missing_sidecars}")
         return errors
 
     def format_errors(self, title: str, errors: list[str]) -> str:
@@ -329,10 +385,12 @@ class ProjectConfig:
         return [
             f"project_root = {self.project_root}",
             f"project_drive = {self.project_drive or '(无盘符路径)'}",
+            f"shp_root = {self.shp_root}",
             f"test_root = {self.test_root}",
             f"date_root = {self.date_root}",
             f"date_raw_dir = {self.date_raw_dir}",
             f"date_process_dir = {self.date_process_dir}",
+            f"index_runs_dir = {self.index_runs_dir}",
             f"date_out_non_agri_dir = {self.date_out_non_agri_dir}",
             f"feature_calc_dir = {self.feature_calc_dir}",
             f"raw_export_wide_csv = {self.raw_export_wide_csv}",

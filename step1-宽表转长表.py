@@ -14,32 +14,32 @@
 """
 from __future__ import annotations
 
-import os
 import re
-import sys
 import time
 from pathlib import Path
 
 import pandas as pd
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from project_config import CONFIG  # noqa: E402
+
+# ============================================================================
+# 路径建议统一使用 /，例如 Path("out_nonAgri/v2_corrected/文件.csv")。
+# 请勿在普通字符串中直接写 \v、\t 等反斜杠组合，它们会被 Python 当成转义字符。
+# ============================================================================
+INPUT_CSV = Path("data/raw/Export_Output.csv")
+OUTPUT_CSV = Path("data/raw/Export_Output_LongFormat.csv")
+MONTHS = [4, 5, 6, 7, 8, 9, 10]
+CHUNK_SIZE = 50_000  # 大文件分块读取行数；内存不足时可调小。
 
 
 MONTH_SUFFIX_RE = re.compile(r"^(?P<base>.+)_M(?P<month>4|5|6|7|8|9|10)$")
 ID_COLUMNS = ["FID", "parcel_id"]
-DEFAULT_CHUNK_SIZE = 50_000
 
-
-def get_chunk_size() -> int:
-    """允许用环境变量临时调大或调小分块大小，避免大 CSV 一次性占满内存。"""
-    value = os.environ.get("NONAGRI_WIDE_TO_LONG_CHUNK_SIZE")
-    if not value:
-        return DEFAULT_CHUNK_SIZE
-    try:
-        return max(1, int(value))
-    except ValueError:
-        return DEFAULT_CHUNK_SIZE
+def resolve_manual_path(path: Path) -> Path:
+    """将手动填写的相对路径定位到脚本目录；绝对路径保持不变。"""
+    path = path.expanduser()
+    if path.is_absolute():
+        return path
+    return Path(__file__).resolve().parent / path
 
 
 def collect_month_columns(columns: list[str], months: list[int]) -> tuple[dict[int, list[tuple[str, str]]], list[str]]:
@@ -123,12 +123,16 @@ def reshape_chunk(
     return pd.concat(long_parts, ignore_index=True)
 
 
-def wide_to_long_csv(input_csv: Path, output_csv: Path, chunksize: int) -> Path:
+def wide_to_long_csv(
+    input_csv: Path,
+    output_csv: Path,
+    months: list[int],
+    chunksize: int,
+) -> Path:
     """分块读取宽表并写出长表，适合处理几百 MB 的 CSV。"""
     if not input_csv.exists():
         raise FileNotFoundError(f"找不到宽表输入文件：{input_csv}")
 
-    months = [int(month) for month in CONFIG.get("processing", "full_months")]
     header = pd.read_csv(input_csv, encoding="utf-8-sig", nrows=0).columns.tolist()
     id_columns = [column for column in ID_COLUMNS if column in header]
     if "parcel_id" not in id_columns:
@@ -182,11 +186,11 @@ def wide_to_long_csv(input_csv: Path, output_csv: Path, chunksize: int) -> Path:
 
 
 def main() -> None:
-    CONFIG.ensure_runtime_dirs()
     wide_to_long_csv(
-        input_csv=CONFIG.raw_export_wide_csv,
-        output_csv=CONFIG.raw_export_long_csv,
-        chunksize=get_chunk_size(),
+        input_csv=resolve_manual_path(INPUT_CSV),
+        output_csv=resolve_manual_path(OUTPUT_CSV),
+        months=MONTHS,
+        chunksize=max(1, int(CHUNK_SIZE)),
     )
 
 
