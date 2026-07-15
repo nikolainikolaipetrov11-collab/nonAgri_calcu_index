@@ -10,6 +10,15 @@ from pathlib import Path
 from typing import Any
 
 
+# ==================== 用户手动配置区 ====================
+# 分区统计使用的地块 shp。这里只需要修改引号中的“路径 + 文件名”。
+# 写相对路径时，会自动使用项目当前所在移动硬盘的盘符，例如：
+#   r"test\shp\new_parcel.shp" -> F:\test\shp\new_parcel.shp（项目在 F: 盘时）
+# 也可以填写完整绝对路径，例如：r"D:\vector\new_parcel.shp"。
+# 临时设置的 NONAGRI_PARCEL_SHP 环境变量优先级更高，不会改动这里的长期配置。
+MANUAL_PARCEL_SHP = r"test\shp\dk.shp"
+
+
 def _env_path(name: str, default: Path) -> Path:
     """读取路径类环境变量；未设置时使用默认路径。"""
     value = os.environ.get(name)
@@ -224,12 +233,21 @@ class ProjectConfig:
         }
 
     def _detect_parcel_shp(self) -> Path:
+        """确定分区统计 shp，优先级为环境变量、手动配置、自动候选路径。"""
         env_value = os.environ.get("NONAGRI_PARCEL_SHP")
         if env_value:
             return Path(env_value).expanduser().resolve()
 
+        manual_value = MANUAL_PARCEL_SHP.strip()
+        if manual_value:
+            manual_path = Path(manual_value).expanduser()
+            if manual_path.is_absolute():
+                return manual_path.resolve()
+            # 相对路径按移动硬盘根目录解析，项目盘符变化后无需再次改配置。
+            return _same_drive_path(self.project_root, *manual_path.parts).resolve()
+
         candidates = [
-            self.test_root / "shp" / "huocheng_dk_260605.shp",
+            self.test_root / "shp" / "dk.shp",
             self.date_root / "parcel.shp",
             self.test_root / "shp" / "parcel.shp",
             self.date_root / "shp" / "parcel.shp",
@@ -293,8 +311,11 @@ class ProjectConfig:
         if not self.parcel_shp.exists():
             errors.append(
                 "地块矢量 shp 不存在："
-                f"{self.parcel_shp}。请设置环境变量 NONAGRI_PARCEL_SHP 指向实际 shp 文件。"
+                f"{self.parcel_shp}。请修改 project_config.py 顶部的 MANUAL_PARCEL_SHP，"
+                "或设置环境变量 NONAGRI_PARCEL_SHP 指向实际 shp 文件。"
             )
+        elif self.parcel_shp.suffix.lower() != ".shp":
+            errors.append(f"地块矢量文件必须是 .shp：{self.parcel_shp}")
         return errors
 
     def format_errors(self, title: str, errors: list[str]) -> str:

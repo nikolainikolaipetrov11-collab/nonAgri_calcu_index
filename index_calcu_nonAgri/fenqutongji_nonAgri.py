@@ -7,6 +7,7 @@ import glob
 import json
 import re
 import rasterio
+from rasterio.enums import Resampling
 from rasterio.merge import merge
 from rasterio.windows import Window
 from rasterio.mask import mask
@@ -212,11 +213,15 @@ def calculate_gf1_indices(input_dat, output_tif):
 
 
 def memory_safe_mosaic(src_paths, out_path, chunk_size=4096):
-    """在统一像元网格上按稳定顺序选择第一景有效像元。
+    """在第一景影像的像元网格上按稳定顺序选择第一景有效像元。
 
     单景指数 tif 的前 8 个业务/纹理波段使用共同有效掩膜，因此 ``method='first'`` 会从
     同一景影像复制整组指数。旧版 ``method='max'`` 会让每个指数各自选择最大值，
     从而把不同日期的植被、水体和建设指数拼成一个现实中不存在的像元。
+
+    不同正射影像的起始坐标可能存在小于一个像元的网格相位差。这不等于地物一定错位，
+    也不应要求偏移量必须恰好是整数像元。这里以排序后的第一景为基准网格，合并时使用
+    最近邻方式对齐其他影像，避免对已经计算好的指数做双线性平滑。
     """
     if not src_paths:
         raise ValueError("没有成功生成任何单景指数 tif，无法执行镶嵌。")
@@ -231,26 +236,47 @@ def memory_safe_mosaic(src_paths, out_path, chunk_size=4096):
 
         base_transform = reference.transform
         res_x, res_y = reference.res
-        offsets = []
+        # 使用浮点像元范围计算整个镶嵌边界。旧代码先把影像起点四舍五入为整数，
+        # 同时又要求小数误差小于 1e-5 像元，实际远严于“1 个像元以内”的项目要求。
+        # 改为 floor/ceil 包住所有影像，再交给 rasterio 按参考网格最近邻对齐。
+        pixel_extents = []
+        max_grid_phase = 0.0
         for src in srcs:
             if src.count != 9:
                 raise ValueError(f"单景指数 tif 必须为 9 波段（含覆盖率辅助波段）：{src.name}")
             if src.crs != reference.crs or not np.allclose(src.res, reference.res, rtol=0, atol=1e-7):
                 raise ValueError(f"影像 CRS 或分辨率不一致，请先完成配准：{src.name}")
+            if abs(src.transform.b) > 1e-9 or abs(src.transform.d) > 1e-9:
+                raise ValueError(f"影像存在旋转项，请先转换为北向上网格：{src.name}")
+
             col_offset_float = (src.transform.c - base_transform.c) / base_transform.a
             row_offset_float = (src.transform.f - base_transform.f) / base_transform.e
-            col_offset = int(round(col_offset_float))
-            row_offset = int(round(row_offset_float))
-            if not np.isclose(col_offset_float, col_offset, atol=1e-5) or not np.isclose(
-                row_offset_float, row_offset, atol=1e-5
-            ):
-                raise ValueError(f"影像像元网格未对齐到 1 个像元以内：{src.name}")
-            offsets.append((col_offset, row_offset, src.width, src.height))
+            col_phase = abs(col_offset_float - round(col_offset_float))
+            row_phase = abs(row_offset_float - round(row_offset_float))
+            grid_phase = max(col_phase, row_phase)
+            max_grid_phase = max(max_grid_phase, grid_phase)
+            if grid_phase > 1e-5:
+                logging.info(
+                    "      [!] 检测到亚像元网格偏移，将按第一景最近邻对齐: "
+                    f"{Path(src.name).name} "
+                    f"(列相位差={col_phase:.4f}，行相位差={row_phase:.4f} 像元)"
+                )
 
-        min_col = min(item[0] for item in offsets)
-        min_row = min(item[1] for item in offsets)
-        max_col = max(item[0] + item[2] for item in offsets)
-        max_row = max(item[1] + item[3] for item in offsets)
+            pixel_extents.append(
+                (
+                    col_offset_float,
+                    row_offset_float,
+                    col_offset_float + src.width,
+                    row_offset_float + src.height,
+                )
+            )
+
+        # 加入极小容差，避免本应为整数的浮点值因 1e-12 误差意外多扩一行或一列。
+        edge_tolerance = 1e-9
+        min_col = int(np.floor(min(item[0] for item in pixel_extents) + edge_tolerance))
+        min_row = int(np.floor(min(item[1] for item in pixel_extents) + edge_tolerance))
+        max_col = int(np.ceil(max(item[2] for item in pixel_extents) - edge_tolerance))
+        max_row = int(np.ceil(max(item[3] for item in pixel_extents) - edge_tolerance))
         width = max_col - min_col
         height = max_row - min_row
         global_transform = base_transform * rasterio.Affine.translation(min_col, min_row)
@@ -276,6 +302,8 @@ def memory_safe_mosaic(src_paths, out_path, chunk_size=4096):
             dst.update_tags(
                 calc_ver=CALC_VERSION,
                 mosaic_mode="first_valid_vector",
+                grid_align="reference_nearest",
+                max_grid_phase=f"{max_grid_phase:.6f}",
                 reflectance_scale=str(REFLECTANCE_SCALE),
             )
             for band_index, description in enumerate(BAND_DESCRIPTIONS, start=1):
@@ -307,6 +335,7 @@ def memory_safe_mosaic(src_paths, out_path, chunk_size=4096):
                         res=(res_x, res_y),
                         nodata=np.nan,
                         method='first',
+                        resampling=Resampling.nearest,
                     )
                     write_h = min(curr_h, chunk_mosaic.shape[1])
                     write_w = min(curr_w, chunk_mosaic.shape[2])
@@ -470,6 +499,7 @@ def extract_optical_features(shp_path, tif_path, output_csv):
         "calc_version": CALC_VERSION,
         "reflectance_scale": REFLECTANCE_SCALE,
         "mosaic_mode": "first_valid_vector",
+        "grid_align": "reference_nearest",
         "min_stats_pixels": MIN_STATS_PIXELS,
         "min_coverage": MIN_COVERAGE,
         "min_index_valid": MIN_INDEX_VALID,
@@ -502,6 +532,7 @@ def _feature_output_is_current(csv_path):
         and metadata.get("calc_version") == CALC_VERSION
         and metadata.get("reflectance_scale") == REFLECTANCE_SCALE
         and metadata.get("mosaic_mode") == "first_valid_vector"
+        and metadata.get("grid_align") == "reference_nearest"
         and metadata.get("min_stats_pixels") == MIN_STATS_PIXELS
         and metadata.get("min_coverage") == MIN_COVERAGE
         and metadata.get("min_index_valid") == MIN_INDEX_VALID
@@ -519,6 +550,7 @@ def _mosaic_is_current(tif_path):
                 src.count == 9
                 and tags.get("calc_ver") == CALC_VERSION
                 and tags.get("mosaic_mode") == "first_valid_vector"
+                and tags.get("grid_align") == "reference_nearest"
                 and tags.get("reflectance_scale") == str(REFLECTANCE_SCALE)
             )
     except Exception:

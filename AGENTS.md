@@ -270,7 +270,7 @@ $env:NONAGRI_PARCEL_SHP="E:\test\shp\huocheng_dk_260605.shp"
 - 修正版特征默认输出目录：`<项目根目录>\out_nonAgri\v2_corrected`。旧版 `out_nonAgri` 根目录中的结果保留用于对照，不覆盖、不批量删除。
 - 修正版中间过程输出通常放在：`<项目根目录>\out_nonAgri\v2_corrected\process`
 - GF-1 原始影像默认从项目当前盘符下的 `<当前盘符>:\test\date\raw` 读取，不会复制到本项目目录。例如项目当前在 `F:\nonAgri_calcu_Index`，就读取 `F:\test\date\raw`；换电脑后如果项目变成 `E:\nonAgri_calcu_Index`，就自动读取 `E:\test\date\raw`。
-- 地块 shp 默认使用项目当前盘符下的 `<当前盘符>:\test\shp\huocheng_dk_260605.shp`；如果文件名或位置变化，请用 `NONAGRI_PARCEL_SHP` 指定实际文件。
+- 地块 shp 默认使用项目当前盘符下的 `<当前盘符>:\test\shp\huocheng_dk_260605.shp`。需要长期修改路径或文件名时，编辑 `project_config.py` 顶部的 `MANUAL_PARCEL_SHP`；写成 `test\shp\文件名.shp` 这类相对路径可自动适配移动硬盘盘符变化。临时切换时可用 `NONAGRI_PARCEL_SHP` 覆盖。
 - 宽表默认输出：`<项目根目录>\out_nonAgri\v2_corrected\Dynamic_TimeSeries_WideTable_Mutation.csv`
 - 长表默认输出：`<项目根目录>\out_nonAgri\v2_corrected\Dynamic_TimeSeries_LongTable.csv`
 - 张量默认输出：`<项目根目录>\out_nonAgri\v2_corrected\Dynamic_TimeSeries_Tensor.npy`

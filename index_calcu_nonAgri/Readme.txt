@@ -9,6 +9,18 @@
 4. python index_calcu_nonAgri\build_csv.py
 5. python index_calcu_nonAgri\build_long_csv.py
 
+手动修改分区统计 shp：
+
+打开项目根目录中的 project_config.py，只修改顶部这一行引号内的内容：
+
+MANUAL_PARCEL_SHP = r"test\shp\huocheng_dk_260605.shp"
+
+- shp 与项目位于同一块移动硬盘时，建议填写从盘符根目录开始的相对路径，不要写盘符。例如改为 r"test\shp\new_parcel.shp"。移动硬盘盘符从 F: 变成 E: 后仍能自动定位。
+- shp 位于其他磁盘时，可以填写完整路径，例如 r"D:\vector\new_parcel.shp"。
+- 路径和文件名均可修改，但必须指向 .shp 文件；同目录下配套的 .dbf、.shx、.prj 等文件也应保留。
+- 临时使用其他 shp 时，仍可设置 NONAGRI_PARCEL_SHP；环境变量会优先于上述手动配置。
+- 修改后先运行 python project_config.py，检查输出中的 parcel_shp 是否正确，再运行指数和纹理脚本。
+
 默认输出位置：
 
 out_nonAgri\v2_corrected
@@ -43,5 +55,6 @@ out_nonAgri\v2_corrected
 注意：
 
 - 光学脚本会抽样检查反射率量纲，发现 scale 明显不合理时会停止并给出提示。
+- 同月各景 CRS 和分辨率必须一致。若正射结果的像元起点存在亚像元相位差，镶嵌会以排序后的第一景为参考网格进行最近邻对齐，并在日志中打印行、列相位差；这只统一像元网格，不能代替控制点配准精度检查。
 - 缺失值不会再自动写成真实 0；必须结合 qa_flag、q_score 和质量矩阵判断。
 - 单景临时 tif 按项目安全规则保留，不会由脚本批量删除。
