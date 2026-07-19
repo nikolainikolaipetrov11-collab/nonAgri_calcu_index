@@ -14,18 +14,19 @@ from pathlib import Path
 import sys
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 from project_config import CONFIG
+from build_long_csv import read_month_table
 from feature_schema import (
     CALC_VERSION,
     FEATURE_ORDER,
-    LEGACY_TO_SHORT,
-    OPTICAL_FEATURES,
-    OPTICAL_QUALITY_FIELDS,
     QUALITY_FIELDS,
-    TEXTURE_FEATURES,
-    TEXTURE_QUALITY_FIELDS,
     delta_field_name,
     monthly_field_name,
     validate_schema,
+)
+from sar_fusion import (
+    WET_ALGORITHM_VERSION,
+    apply_multisource_quality,
+    derive_relative_wetness,
 )
 
 warnings.filterwarnings("ignore")
@@ -67,56 +68,13 @@ def _normalize_parcel_id(df, source_path):
     return out
 
 
-def _numeric_quality(values, default=0.0):
-    return pd.to_numeric(values, errors="coerce").replace([np.inf, -np.inf], np.nan).fillna(default)
-
-
 def _read_month_table(month, input_dir=None):
+    """复用长表的月度融合逻辑，保证长表、宽表和张量字段完全一致。"""
     source_dir = Path(input_dir or OUT_PATH)
-    opt_path = source_dir / f"Optical_Features_out_{month}.csv"
-    tex_path = source_dir / f"Texture_Features_out_{month}.csv"
-    if not opt_path.exists() or opt_path.stat().st_size == 0:
+    table = read_month_table(int(month), source_dir)
+    if table is None:
         return None
-
-    df_opt = _normalize_parcel_id(pd.read_csv(opt_path, encoding="utf-8-sig"), opt_path)
-    df_opt.rename(columns={name: short for name, short in LEGACY_TO_SHORT.items() if name in df_opt.columns}, inplace=True)
-    missing_optical = [field for field in OPTICAL_FEATURES if field not in df_opt.columns]
-    if missing_optical:
-        raise ValueError(f"{opt_path} 缺少光学特征：{missing_optical}")
-    for field in OPTICAL_QUALITY_FIELDS:
-        if field not in df_opt.columns:
-            df_opt[field] = 0.0 if field != "qa_flag" else 16
-    df_opt = df_opt[["parcel_id", *OPTICAL_QUALITY_FIELDS, *OPTICAL_FEATURES]]
-
-    if tex_path.exists() and tex_path.stat().st_size > 0:
-        df_tex = _normalize_parcel_id(pd.read_csv(tex_path, encoding="utf-8-sig"), tex_path)
-        df_tex.rename(columns={name: short for name, short in LEGACY_TO_SHORT.items() if name in df_tex.columns}, inplace=True)
-        for field in TEXTURE_QUALITY_FIELDS:
-            if field not in df_tex.columns:
-                df_tex[field] = 0.0
-        for field in TEXTURE_FEATURES:
-            if field not in df_tex.columns:
-                df_tex[field] = np.nan
-        df_tex = df_tex[["parcel_id", *TEXTURE_QUALITY_FIELDS, *TEXTURE_FEATURES]]
-        df_month = pd.merge(df_opt, df_tex, on="parcel_id", how="left")
-    else:
-        logging.warning(f"  [质量提示] 缺少 {month} 月纹理文件；纹理保留 NaN，tex_valid=0。")
-        df_month = df_opt.copy()
-        df_month["tex_n"] = 0
-        df_month["tex_valid"] = 0.0
-        for field in TEXTURE_FEATURES:
-            df_month[field] = np.nan
-
-    for field in ["cov_ratio", "idx_valid", "tex_valid"]:
-        df_month[field] = _numeric_quality(df_month[field], default=0.0).clip(0.0, 1.0)
-    df_month["tex_n"] = _numeric_quality(df_month["tex_n"], default=0.0)
-    df_month["qa_flag"] = _numeric_quality(df_month["qa_flag"], default=16).astype(int)
-
-    # 纹理只有 3/38 维，因此纹理缺失不能把光学质量整体归零；按维度占比折算。
-    optical_quality = df_month["cov_ratio"] * df_month["idx_valid"]
-    texture_factor = (len(OPTICAL_FEATURES) + len(TEXTURE_FEATURES) * df_month["tex_valid"]) / len(FEATURE_ORDER)
-    df_month["q_score"] = (optical_quality * texture_factor).clip(0.0, 1.0)
-    return df_month[["parcel_id", *QUALITY_FIELDS, *FEATURE_ORDER]]
+    return table.drop(columns="month")[["parcel_id", *QUALITY_FIELDS, *FEATURE_ORDER]]
 
 
 def _missing_month_table(parcel_ids):
@@ -125,6 +83,7 @@ def _missing_month_table(parcel_ids):
     for field in QUALITY_FIELDS:
         result[field] = 0.0
     result["qa_flag"] = 16
+    result["sar_flag"] = 16
     for field in FEATURE_ORDER:
         result[field] = np.nan
     return result[["parcel_id", *QUALITY_FIELDS, *FEATURE_ORDER]]
@@ -158,7 +117,7 @@ def build_mutation_tensor(input_dir=None, output_dir=None, months=None, run_info
         feature_manifest_json = FEATURE_MANIFEST_JSON
 
     logging.info("=" * 70)
-    logging.info("启动 v2 修正流程：38维时序张量、质量矩阵与可追溯宽表")
+    logging.info("启动多源流程：47维时序张量、质量矩阵与可追溯宽表")
     logging.info("=" * 70)
     logging.info(f"特征读取目录: {source_dir}")
     logging.info(f"汇总结果输出目录: {feature_wide_csv.parent}")
@@ -170,20 +129,18 @@ def build_mutation_tensor(input_dir=None, output_dir=None, months=None, run_info
             month_tables[month] = table
             logging.info(f"  [+] {month} 月：{len(table)} 个地块")
         else:
-            logging.warning(f"  [缺失] {month} 月没有有效光学 CSV，将写入缺月质量标记。")
+            logging.warning(f"  [缺失] {month} 月没有有效光学/SAR CSV，将写入缺月质量标记。")
 
     if not month_tables:
         raise FileNotFoundError(
-            f"未在 {source_dir} 找到 Optical_Features_out_月份.csv 等 v2 光学特征文件。"
+            f"未在 {source_dir} 找到任何月度光学或 SAR 特征 CSV。"
         )
 
     parcel_ids = sorted(
         set().union(*(set(table["parcel_id"].tolist()) for table in month_tables.values())),
         key=lambda value: (not str(value).isdigit(), int(value) if str(value).isdigit() else str(value)),
     )
-    global_df = pd.DataFrame({"parcel_id": parcel_ids})
-
-    # 每个月都对齐到同一个地块全集。缺失仍为 NaN，并通过 qa_flag/q_score 明确记录。
+    # 每个月都对齐到同一个地块全集。缺失仍为 NaN，并通过质量标记明确记录。
     aligned_month_tables = {}
     for month in run_months:
         source = month_tables.get(month)
@@ -194,6 +151,24 @@ def build_mutation_tensor(input_dir=None, output_dir=None, months=None, run_info
             missing_rows = aligned["qa_flag"].isna()
             aligned.loc[missing_rows, QUALITY_FIELDS] = 0.0
             aligned.loc[missing_rows, "qa_flag"] = 16
+            aligned.loc[missing_rows, "sar_flag"] = 16
+        aligned_month_tables[month] = aligned
+
+    # HH_wet 必须先看到同一地块的完整月份序列，不能在单月 CSV 中伪造。
+    long_parts = []
+    for month in run_months:
+        part = aligned_month_tables[month].copy()
+        part["month"] = int(month)
+        long_parts.append(part)
+    fused_long = derive_relative_wetness(pd.concat(long_parts, ignore_index=True))
+    fused_long = apply_multisource_quality(fused_long)
+
+    global_df = pd.DataFrame({"parcel_id": parcel_ids})
+    for month in run_months:
+        aligned = fused_long.loc[fused_long["month"] == month].drop(columns="month")
+        aligned = pd.DataFrame({"parcel_id": parcel_ids}).merge(
+            aligned, on="parcel_id", how="left", validate="one_to_one"
+        )
         aligned_month_tables[month] = aligned
         rename_map = {
             field: monthly_field_name(field, month)
@@ -258,6 +233,13 @@ def build_mutation_tensor(input_dir=None, output_dir=None, months=None, run_info
         "feature_count": len(FEATURE_ORDER),
         "features": FEATURE_ORDER,
         "quality_fields": QUALITY_FIELDS,
+        "sar_mode": CONFIG.get("sar", "mode"),
+        "sar_mapping_assumption": CONFIG.get("sar", "mapping_assumption"),
+        "calibrated_backscatter": False,
+        "relative_moisture_only": True,
+        "relative_moisture_direction": CONFIG.get("sar", "wet_direction"),
+        "wet_algorithm_version": WET_ALGORITHM_VERSION,
+        "wet_reference": "same_parcel_all_valid_months_p10_p90",
         "tensor_shape": list(tensor_3d.shape),
         "quality_shape": list(quality_matrix.shape),
         "missing_policy": "CSV keeps NaN; tensor uses per-month per-feature median; all-missing column uses 0",
@@ -267,7 +249,7 @@ def build_mutation_tensor(input_dir=None, output_dir=None, months=None, run_info
     feature_manifest_json.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
     logging.info("\n" + "=" * 70)
-    logging.info(f"完成：{parcel_count} 个地块，固定 38 维特征")
+    logging.info(f"完成：{parcel_count} 个地块，固定 47 维多源特征")
     logging.info(f"  -> 宽表（保留 NaN）: {feature_wide_csv}")
     logging.info(f"  -> 张量（中位数补值）: {feature_tensor_npy} {tensor_3d.shape}")
     logging.info(f"  -> 质量矩阵: {feature_quality_npy} {quality_matrix.shape}")

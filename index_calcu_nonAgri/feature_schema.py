@@ -1,7 +1,8 @@
 """非农化指数计算流程共用的字段模式。
 
-业务模型仍使用固定的 38 维遥感特征。覆盖率、有效像元数和质量标记属于
-可追溯元数据，不计入 38 维特征，避免模型把“影像缺失”误学成某一地物类别。
+光学基线保持固定 38 维，多源融合模型使用 47 维遥感特征。覆盖率、有效像元数
+和质量标记属于可追溯元数据，不计入业务特征，避免模型把“影像缺失”误学成
+某一地物类别。
 
 本文件集中维护字段名，所有写入 CSV 的字段都不超过 10 个字符，防止后续
 写入 shapefile/dbf 时被 GIS 软件自动截断并产生重名。
@@ -9,7 +10,7 @@
 from __future__ import annotations
 
 
-CALC_VERSION = "2.0.1"
+CALC_VERSION = "4.0.0"
 
 INDEX_PREFIXES = {
     "NDVI": "NDV",
@@ -57,12 +58,55 @@ OPTICAL_FEATURES = [
 ]
 
 TEXTURE_FEATURES = ["GLCcon", "GLCcor", "LBPvar"]
-FEATURE_ORDER = [*OPTICAL_FEATURES, *TEXTURE_FEATURES]
+BASE_FEATURE_ORDER = [*OPTICAL_FEATURES, *TEXTURE_FEATURES]
 
-# 质量字段仅用于降权、人工核查和定位问题，不计入上面的 38 维业务特征。
-OPTICAL_QUALITY_FIELDS = ["px_total", "px_cover", "cov_ratio", "idx_valid", "qa_flag"]
+# 当前 SAR 是采用统一灰度映射假设的 8 位 HH 成果，不是带 dB/Sigma0 单位的
+# 物理后向散射产品。因此字段统一使用 HH 前缀，但在元数据中明确记录 byte_gray_proxy。
+SAR_DIRECT_FEATURES = [
+    "HH_mn",
+    "HH_md",
+    "HH_cv",
+    "HH_95",
+    "HH_con",
+    "HH_ent",
+    "HH_hom",
+    "HH_cor",
+]
+SAR_DERIVED_FEATURES = ["HH_wet"]
+SAR_FEATURES = [*SAR_DIRECT_FEATURES, *SAR_DERIVED_FEATURES]
+FEATURE_ORDER = [*BASE_FEATURE_ORDER, *SAR_FEATURES]
+
+# 质量字段仅用于降权、人工核查和定位问题，不计入上面的业务特征。
+OPTICAL_QUALITY_FIELDS = [
+    "px_total",
+    "px_cover",
+    "cov_ratio",
+    "idx_valid",
+    # 来源数量、补景比例、辐射质量和残留明显云均只用于质量控制，不进入 38 维特征。
+    "src_n",
+    "mix_ratio",
+    "rad_score",
+    "cld_ratio",
+    "qa_flag",
+]
 TEXTURE_QUALITY_FIELDS = ["tex_n", "tex_valid"]
-QUALITY_FIELDS = [*OPTICAL_QUALITY_FIELDS, *TEXTURE_QUALITY_FIELDS, "q_score"]
+SAR_SOURCE_QUALITY_FIELDS = [
+    "sar_n",
+    "sar_cov",
+    "sar_valid",
+    "sar_sat",
+    "sar_zero",
+    "sar_flag",
+    "sar_q",
+]
+SAR_DERIVED_QUALITY_FIELDS = ["wet_valid"]
+SAR_QUALITY_FIELDS = [*SAR_SOURCE_QUALITY_FIELDS, *SAR_DERIVED_QUALITY_FIELDS]
+QUALITY_FIELDS = [
+    *OPTICAL_QUALITY_FIELDS,
+    *TEXTURE_QUALITY_FIELDS,
+    *SAR_QUALITY_FIELDS,
+    "q_score",
+]
 
 # 兼容人工指定旧输出目录时的旧字段名。新版文件始终直接写短字段名。
 LEGACY_TO_SHORT: dict[str, str] = {}
@@ -100,18 +144,39 @@ WIDE_BASE_NAMES: dict[str, str] = {
     "GLCcon": "GLCcon",
     "GLCcor": "GLCcor",
     "LBPvar": "LBPvar",
+    "HH_mn": "HHmn",
+    "HH_md": "HHmd",
+    "HH_cv": "HHcv",
+    "HH_95": "HH95",
+    "HH_con": "HHcon",
+    "HH_ent": "HHent",
+    "HH_hom": "HHhom",
+    "HH_cor": "HHcor",
+    "HH_wet": "HHwet",
     "px_total": "pxTot",
     "px_cover": "pxCov",
     "cov_ratio": "covRat",
     "idx_valid": "idxVal",
+    "src_n": "srcN",
+    "mix_ratio": "mixRat",
+    "rad_score": "radScr",
+    "cld_ratio": "cldRat",
     "qa_flag": "qaFlg",
     "tex_n": "texN",
     "tex_valid": "texVal",
+    "sar_n": "sarN",
+    "sar_cov": "sarCov",
+    "sar_valid": "sarVld",
+    "sar_sat": "sarSat",
+    "sar_zero": "sarZro",
+    "sar_flag": "sarFlg",
+    "sar_q": "sarQ",
+    "wet_valid": "wetVld",
     "q_score": "qScore",
 }
 
 # 长表可能直接使用规范名，也可能由宽表去掉 _M4 后缀得到紧凑名；两种都不得
-# 被动态特征选择误当成 38 维业务特征。
+# 被动态特征选择误当成光学基线或47维多源业务特征。
 QUALITY_NON_FEATURE_FIELDS = {
     *QUALITY_FIELDS,
     *[WIDE_BASE_NAMES[field_name] for field_name in QUALITY_FIELDS],
@@ -146,8 +211,13 @@ def delta_field_name(kind: str, previous_month: int, current_month: int) -> str:
 
 def validate_schema(full_months: list[int] | tuple[int, ...]) -> None:
     """在脚本启动时检查维度、重名和字段长度，避免错误输出到大文件后才发现。"""
-    if len(FEATURE_ORDER) != 38:
-        raise ValueError(f"业务特征必须保持 38 维，当前为 {len(FEATURE_ORDER)} 维。")
+    if len(BASE_FEATURE_ORDER) != 38:
+        raise ValueError(f"光学基线必须保持 38 维，当前为 {len(BASE_FEATURE_ORDER)} 维。")
+    if len(SAR_FEATURES) != 9 or len(FEATURE_ORDER) != 47:
+        raise ValueError(
+            f"多源业务特征必须为 38+9=47 维；当前 SAR={len(SAR_FEATURES)}，"
+            f"总计={len(FEATURE_ORDER)}。"
+        )
     all_long_fields = ["parcel_id", "month", *QUALITY_FIELDS, *FEATURE_ORDER]
     duplicates = {name for name in all_long_fields if all_long_fields.count(name) > 1}
     if duplicates:
@@ -156,5 +226,12 @@ def validate_schema(full_months: list[int] | tuple[int, ...]) -> None:
     if too_long:
         raise ValueError(f"字段名超过 10 字符：{too_long}")
     for month in full_months:
-        for field_name in [*QUALITY_FIELDS, *FEATURE_ORDER]:
+        month_names = [
             monthly_field_name(field_name, int(month))
+            for field_name in [*QUALITY_FIELDS, *FEATURE_ORDER]
+        ]
+        month_duplicates = {
+            name for name in month_names if month_names.count(name) > 1
+        }
+        if month_duplicates:
+            raise ValueError(f"{month} 月宽表字段缩写重名：{sorted(month_duplicates)}")

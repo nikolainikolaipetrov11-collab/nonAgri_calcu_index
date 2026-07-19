@@ -15,19 +15,23 @@
 - 建筑或裸露建设相关状态：`UBI`、`ISI`
 - 土壤和裸地状态：可结合光谱指数、裸地特征和月份变化判断
 - 纹理状态：`GLCM`、`LBP`
+- HH 雷达结构：`HH_mn`、`HH_md`、`HH_cv`、`HH_95` 和 SAR-GLCM
+- 相对水分：`HH_wet`，使用同一地块全部有效 HH 月份做 P10—P90 归一化；仅作为无物理单位的相对代理，不得写成含水率百分比
 - 时序变化：`delta_NDVI` 等月际变化特征
 
 这些特征用于描述同一地块在 4-10 月每个月的植被、水体、建筑、土壤和纹理状态。后续模型应基于这些特征学习“某个地块某个月属于哪种地表覆盖类型”。
 
-当前代码中的特征总维度按 38 维口径说明。后续如果新增、删除或重命名特征，应同步更新特征构建脚本、训练输入列、输出字段说明和本文档中的维度描述，避免说明文档与代码不一致。
+当前光学基线为 38 维，多源融合增加 9 个 HH 灰度代理特征，总计 47 维。`03_iter_self_training.py` 在融合模式下再加入 `month`，随机森林实际接收 48 个输入字段；设置 `NONAGRI_FEATURE_SET=optical` 时保留“38维基线 + month”的39列消融对照。`month` 不写入遥感特征张量。后续新增、删除或重命名特征时，必须同步更新特征构建、训练输入、输出说明和维度文档。
 
 ### 影像来源、多源配准与特征质量控制
 
-现阶段，项目主要基于高分一号光学遥感时序数据，围绕地块尺度构建植被、水体、建筑/裸地、土壤及纹理等多维特征体系。主要用于表征不同月份地块的植被长势、水体变化、裸土暴露及建设扰动等信息。后续可结合 Sentinel-1 等雷达数据，作为光学特征的多源补充。
+现阶段使用 GF-1 光学时序和 4—10 月单波段 HH 雷达灰度成果。当前 HH TIFF 为统一灰度映射假设下的 8 位代理产品，不具备 dB、Sigma0 或 Gamma0 物理单位。SAR 重点用于建筑—裸土结构区分；强度和 `HH_wet` 只能解释为相对灰度与相对水分代理，不得当作定量土壤水分。`HH_wet` 不再由光学植被、水体或SAR纹理条件过滤，而是对同一地块全部有效月份的 `HH_md` 做时序归一化。
 
 在影像配准方面，项目以霍城县底图和矢量地块数据作为空间基准，通过图像校准与空间重采样，将不同时相影像统一到相同的坐标系统、空间分辨率和像元网格下，保证多时相、多源数据在地块尺度上的空间一致性。按照地块级统计和变化检测的精度要求，影像配准误差控制在 1 个像元以内。对于边界破碎、面积较小、影像质量较差的地块，则单独进行质量标记。
 
 在特征筛选方面，重点围绕异常值、缺失值、极端值和时序突变值开展质量控制。针对已构建的光学指数特征、纹理特征和月际变化特征，综合考虑指数合理取值范围、影像质量、同月份统计分布、前后月份变化趋势以及地块边界完整性等因素，对异常特征进行识别、剔除或标记。
+
+同月多景影像重叠时，必须按地块自动选择主景：先保证地块基本完整覆盖，再依次比较有效率、重叠区辐射一致性、清晰度和距影像边缘距离。主景无有效像元的位置才允许由其他高质量影像补齐。不同地块可以选择不同影像，同一地块也可以因覆盖缺口使用多景，但同一个像元的 NDVI、EVI、GCVI、SAVI、PISI、UBI、NDWI 和 NIR 必须整组来自同一景。不得使用最大 NDVI、最大 UBI 或逐波段最大值选景，以免制造不存在的光谱组合或系统性偏向某类地物。指数阶段采用全自动规则，不要求人工选景；质量较差时保留质量字段供后续 SAR 融合和模型降权。
 
 ## 月度标签定义
 
@@ -126,16 +130,26 @@ smooth_seq = 0002222
 
 例如，原始含义 `NDVI_mean` 写入表格时应缩写为 `NDV_mn`，`NDVI_q10` 应写为 `NDV_10`（宽表紧凑名为 `NDV10`）；原始含义 `GLCM_Contrast` 应缩写为 `GLCcon`。如果缩写后仍可能与已有字段重名，应优先调整月份、类别或统计量后缀，而不是改变上表中固定缩写的含义。
 
-修正版指数流程还会输出下列质量元数据，它们用于降权和人工核查，不计入固定的 38 维业务特征：
+SAR业务字段统一使用 `HH` 前缀：`HH_mn`、`HH_md`、`HH_cv`、`HH_95`、`HH_con`、`HH_ent`、`HH_hom`、`HH_cor`、`HH_wet`。宽表必须通过集中映射去掉必要的下划线，例如 `HH_con` 在10月写为 `HHcon_M10`，不能直接生成超过10字符的 `HH_con_M10`。所有CSV在写出前必须检查字段长度和重名；禁止依赖GIS自动截断。
+
+修正版多源流程还会输出下列质量元数据，它们用于降权和人工核查，不计入47维业务特征：
 
 - `px_total`：完整地块估算像元数。
 - `px_cover`：当月实际覆盖的有效像元数。
 - `cov_ratio`：地块影像覆盖率。
 - `idx_valid`：NDVI、EVI、GCVI、SAVI、NDWI 核心指数平均有效率。
+- `src_n`：该地块最终实际使用的影像来源数量。
+- `mix_ratio`：非主来源补景像元比例。
+- `rad_score`：所选来源的平均辐射一致性分数。
+- `cld_ratio`：所有候选景均无法补齐的明显云像元比例。
 - `tex_n`：纹理有效像元数。
 - `tex_valid`：三个纹理特征的有效比例。
-- `q_score`：综合质量分，范围 0-1。
-- `qa_flag`：质量位标记；`1` 为低覆盖、`2` 为低指数有效率、`4` 为像元过少、`8` 为处理异常、`16` 为整月或整行缺失。多个问题同时存在时数值相加。
+- `sar_n`、`sar_cov`、`sar_valid`：SAR有效像元数、覆盖率和特征有效率。
+- `sar_sat`、`sar_zero`：255饱和比例和0值比例。
+- `sar_flag`：SAR质量位标记；`1`低覆盖、`2`像元过少、`4`饱和严重、`8`处理异常、`16`缺月、`32`零值异常。
+- `sar_q`：SAR技术诊断分，仅供排查，不作为业务降权依据；`wet_valid`：`HH_wet`是否能完成时序归一化。
+- `q_score`：多源数据完整性分，范围 0-1；SAR部分只判断HH值是否实际存在，不按 `sar_q` 降权。
+- `qa_flag`：质量位标记；`1` 为低覆盖、`2` 为低指数有效率、`4` 为像元过少、`8` 为处理异常、`16` 为整月或整行缺失、`32` 为辐射质量低、`64` 为多景混合比例高、`128` 为残留明显云比例高。多个问题同时存在时数值相加。
 
 CSV 应保留缺失特征为 NaN。只有构建不能包含 NaN 的 NPY 张量或模型输入副本时，才允许按同月份、同特征中位数补值；同时必须保留 `qa_flag`、`q_score` 或独立质量矩阵，不能再次把缺失静默当成真实 0。
 
@@ -182,6 +196,7 @@ parcel_id,month,label
 
 关键字段含义：
 
+- `month`：月份时间上下文，也是模型输入字段之一，用于学习同类光谱特征在不同物候阶段的差异。
 - `src_lbl`：原始阈值分割标签。
 - `src_conf`：原始阈值分割置信度。
 - `pred_lbl`：模型预测标签。
@@ -193,7 +208,7 @@ parcel_id,month,label
 - `smp_wgt`：训练权重，黄金样本应高于规则样本和伪标签样本。
 - `pse_iter`：样本加入训练池的轮次，`0` 为初始规则样本，`1/2/3` 为迭代轮次，`-1` 为黄金样本。
 - `need_chk`：是否建议人工核查。
-- `chk_rsn`：核查原因，`conflict` 表示阈值标签和模型预测冲突，`lowmdl` 表示模型不够确定，`unused` 表示未进入训练池，`ok` 表示暂不优先核查。
+- `chk_rsn`：核查原因，`srcmiss` 表示该月缺少有效规则置信度，`conflict` 表示阈值标签和模型预测冲突，`lowmdl` 表示模型不够确定，`unused` 表示未进入训练池，`ok` 表示暂不优先核查。
 
 所有自训练阈值和权重必须集中从 `project_config.py` 读取，并允许通过环境变量临时调整。常用配置包括：
 
@@ -211,13 +226,15 @@ $env:NONAGRI_ST_GOLD_WEIGHT="3.0"
 
 常见流程脚本包括：
 
-1. `index_calcu_nonAgri\fenqutongji_nonAgri.py`：读取 GF-1 原始影像，进行分区统计、指数计算和中间结果输出。
-2. `index_calcu_nonAgri\extract_texture_nonAgri.py`：提取纹理相关指标。
-3. `index_calcu_nonAgri\build_csv.py`：汇总前面步骤结果，生成时序宽表 CSV、固定 38 维 3D 张量 NPY、质量矩阵 NPY 和字段版本清单。
-4. `index_calcu_nonAgri\build_long_csv.py`：汇总前面步骤结果，生成逐地块、逐月份的长表 CSV；月份字段统一为 `month`，缺失特征保留 NaN。
-5. `index_calcu_nonAgri\run_index_pipeline.py`：指数序列统一入口，复用共享影像缓存，并按 `--shp + --version` 隔离不同地块版本的全部输出。
-6. `03_iter_self_training.py`：当前主线训练脚本，读取 `data\raw\阈值分割结果.csv` 和 `data\sample\Gold_Samples.csv`，进行迭代自训练、均衡采样、全量预测和人工核查样本输出。
-7. `02_train_rf.py`：旧版单次随机森林训练脚本，主要用于对照实验或兼容旧流程；如继续使用，仍应保留月度概率、原始标签和后处理所需字段。
+1. `index_calcu_nonAgri\fenqutongji_nonAgri.py`：读取 GF-1 原始影像，调用质量镶嵌，为每个地块自动选择主景、补齐缺口并提取光学统计。
+2. `index_calcu_nonAgri\quality_mosaic.py`：比较同月影像覆盖、有效率、明显云、相对偏暗和清晰度，直接生成 10 波段版本质量镶嵌，不生成单景指数 TIFF。
+3. `index_calcu_nonAgri\extract_texture_nonAgri.py`：提取NIR纹理相关指标。
+4. `index_calcu_nonAgri\extract_sar_nonAgri.py`：裁剪月度SAR并提取8个直接HH灰度、结构和纹理特征。
+5. `index_calcu_nonAgri\build_long_csv.py`：融合光学、NIR纹理和SAR，并基于同一地块全部有效HH月份计算 `HH_wet`。
+6. `index_calcu_nonAgri\build_csv.py`：生成宽表、固定47维3D张量、质量矩阵和字段清单。
+7. `index_calcu_nonAgri\run_index_pipeline.py`：统一入口，顺序运行 optical、texture、sar、assemble。
+8. `03_iter_self_training.py`：主线训练脚本；融合模式读取47维版本长表，光学模式保留38维基线。
+9. `02_train_rf.py`：旧版单次随机森林训练脚本，主要用于对照实验或兼容旧流程。
 
 当前推荐的模型迭代流程：
 
@@ -253,7 +270,7 @@ python project_config.py
 python index_calcu_nonAgri\run_index_pipeline.py --shp shp\index\dk.shp --version index_dk_v1
 ```
 
-统一入口会复用仅依赖原始影像的月度镶嵌，并把每套 shp 的光学特征、纹理特征、长表、宽表、张量和质量矩阵写入独立版本目录。旧的四个分步脚本继续保留用于兼容和排错，但新任务默认使用 `run_index_pipeline.py`。详细操作见根目录 `指数序列模块使用指南.md`。
+统一入口会为每套 shp 在独立版本目录中生成质量镶嵌、光学特征、NIR纹理、HH特征、47维长表/宽表/张量和质量矩阵。旧分步脚本继续保留用于兼容和排错；新任务默认使用 `run_index_pipeline.py`。详细操作见根目录 `指数序列模块使用指南.md`。
 
 如果需要临时指定地块矢量文件，可以在 PowerShell 中设置环境变量：
 
@@ -268,11 +285,12 @@ $env:NONAGRI_PARCEL_SHP="shp\index\dk.shp"
 - `project_config.py` 会读取自身所在目录，得到当前项目盘符 `project_drive`，再自动拼出同盘符的 `test` 数据目录。
 - 主要代码目录：`<项目根目录>\index_calcu_nonAgri`
 - 默认输出根目录：`<项目根目录>\out_nonAgri`
-- 共享影像中间结果目录：`<项目根目录>\out_nonAgri\v2_corrected\process`。这里只放与 shp 无关的单景指数、月度镶嵌和缓存清单。
 - SHP 版本结果目录：`<项目根目录>\out_nonAgri\index_runs\<版本名>`。不同 shp 或边界版本不得共用版本名。
+- 版本质量镶嵌目录：`<项目根目录>\out_nonAgri\index_runs\<版本名>\mosaics`。主景选择依赖当前 shp，不得跨版本复用；这里只保留最终 10 波段月度 TIFF 和小型来源清单，不生成单景指数 TIFF。
 - GF-1 原始影像默认从项目当前盘符下的 `<当前盘符>:\test\date\raw` 读取，不会复制到本项目目录。例如项目当前在 `F:\nonAgri_calcu_Index`，就读取 `F:\test\date\raw`；换电脑后如果项目变成 `E:\nonAgri_calcu_Index`，就自动读取 `E:\test\date\raw`。
+- SAR 原始影像默认位于 `<项目根目录>\data\raw\sar\月份\*.tif`；可用 `NONAGRI_SAR_DIR` 临时覆盖。版本内裁剪缓存写入 `out_nonAgri\index_runs\<版本名>\sar_cache`，不修改原始SAR。
 - 地块 shp 默认使用项目内的 `<项目根目录>\shp\index\dk.shp`。所有地块矢量及 `.dbf/.shx/.prj` 等同名配套文件都必须保存在项目 `shp` 目录内；命令行使用 `--shp shp\子目录\文件.shp` 切换。
-- 每个版本的宽表、长表、张量、质量矩阵、`feature_manifest.json` 和 `run_manifest.json` 都写入对应的 `out_nonAgri\index_runs\<版本名>`。
+- 每个版本的质量镶嵌、宽表、长表、张量、质量矩阵、`feature_manifest.json` 和 `run_manifest.json` 都写入对应的 `out_nonAgri\index_runs\<版本名>`。
 
 输入数据、输出目录、矢量文件位置等应通过 `project_config.py`、统一入口参数或环境变量控制。除非用户明确要求，不要把本机临时路径直接写死到多个脚本中。若某台电脑的原始影像没有放在同盘符的 `test` 目录下，应优先临时设置 `NONAGRI_TEST_ROOT` 或 `NONAGRI_RAW_DIR`。地块 shp 应先复制到项目本地 `shp` 目录，再通过 `--shp` 选择。
 

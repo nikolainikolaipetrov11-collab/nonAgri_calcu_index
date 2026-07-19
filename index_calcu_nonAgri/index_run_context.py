@@ -136,8 +136,35 @@ def raw_month_signature(raw_dir: Path, month: int) -> str | None:
     return digest.hexdigest()
 
 
+def sar_month_files(sar_raw_dir: Path, month: int) -> list[Path]:
+    """返回一个月份目录中的 SAR TIFF；不把 .ovr/.pyr 等金字塔当作原始影像。"""
+    folder = _month_folder(sar_raw_dir, month)
+    if folder is None:
+        return []
+    files = [
+        path
+        for path in folder.iterdir()
+        if path.is_file() and path.suffix.lower() in {".tif", ".tiff"}
+    ]
+    return sorted({path.resolve() for path in files}, key=lambda path: path.name.lower())
+
+
+def sar_month_signature(sar_raw_dir: Path, month: int) -> str | None:
+    """记录月度 SAR 文件身份；大影像只使用文件名、大小和时间，不做全量哈希。"""
+    files = sar_month_files(sar_raw_dir, month)
+    if not files:
+        return None
+    digest = hashlib.sha256()
+    for path in files:
+        stat = path.stat()
+        digest.update(path.name.encode("utf-8"))
+        digest.update(str(stat.st_size).encode("ascii"))
+        digest.update(str(stat.st_mtime_ns).encode("ascii"))
+    return digest.hexdigest()
+
+
 def file_identity(path: Path) -> str | None:
-    """为大型共享镶嵌生成轻量身份标记，不重新读取整幅 TIFF。"""
+    """为大型版本质量镶嵌生成轻量身份标记，不重新读取整幅 TIFF。"""
     if not path.exists():
         return None
     stat = path.stat()
@@ -153,7 +180,9 @@ class IndexRunContext:
     shp_root: Path
     index_runs_dir: Path
     process_dir: Path
+    mosaic_dir: Path
     raw_dir: Path
+    sar_raw_dir: Path
     shp_path: Path
     run_id: str
     months: list[int]
@@ -162,6 +191,7 @@ class IndexRunContext:
     shp_hash: str
     parcel_info: dict[str, Any]
     raw_signatures: dict[str, str | None]
+    sar_signatures: dict[str, str | None]
     manifest_path: Path
     manifest: dict[str, Any] = field(default_factory=dict)
 
@@ -179,6 +209,22 @@ class IndexRunContext:
         }
         if mosaic_path is not None:
             metadata["mosaic_identity"] = file_identity(mosaic_path)
+        return metadata
+
+    def sar_source_metadata(self, month: int, raster_path: Path | None = None) -> dict[str, Any]:
+        """写入 SAR CSV 元数据，明确灰度代理口径并防止串用另一版影像。"""
+        try:
+            relative_shp = self.shp_path.relative_to(self.project_root).as_posix()
+        except ValueError:
+            relative_shp = str(self.shp_path)
+        metadata: dict[str, Any] = {
+            "run_id": self.run_id,
+            "shp_path": relative_shp,
+            "shp_hash": self.shp_hash,
+            "sar_signature": self.sar_signatures.get(str(month)),
+        }
+        if raster_path is not None:
+            metadata["sar_identity"] = file_identity(raster_path)
         return metadata
 
     def mark_stage(self, name: str, status: str, details: dict[str, Any] | None = None) -> None:
@@ -209,7 +255,14 @@ class IndexRunContext:
         _write_json(self.manifest_path, self.manifest)
 
 
-def create_index_run(config: Any, shp_value: str | Path, run_id: str, months: list[int], calc_version: str) -> IndexRunContext:
+def create_index_run(
+    config: Any,
+    shp_value: str | Path,
+    run_id: str,
+    months: list[int],
+    calc_version: str,
+    processing_config: dict[str, Any] | None = None,
+) -> IndexRunContext:
     """校验输入并创建或安全恢复一个版本目录。"""
     if not VERSION_PATTERN.fullmatch(run_id):
         raise ValueError("版本名只能包含英文字母、数字、下划线和连字符，且长度不超过 64。")
@@ -229,6 +282,10 @@ def create_index_run(config: Any, shp_value: str | Path, run_id: str, months: li
         str(month): raw_month_signature(config.date_raw_dir, month)
         for month in normalized_months
     }
+    sar_signatures = {
+        str(month): sar_month_signature(config.sar_raw_dir, month)
+        for month in normalized_months
+    }
 
     existing = _load_json(manifest_path)
     if existing is None and output_dir.exists() and any(output_dir.iterdir()):
@@ -242,6 +299,7 @@ def create_index_run(config: Any, shp_value: str | Path, run_id: str, months: li
         "shp_hash": shp_hash,
         "months": normalized_months,
         "calc_version": calc_version,
+        "processing_config": processing_config or {},
     }
     if existing is not None:
         mismatches = {
@@ -267,6 +325,21 @@ def create_index_run(config: Any, shp_value: str | Path, run_id: str, months: li
                     "existing": existing.get("raw_signatures"),
                     "current": raw_signatures,
                 }
+        if existing.get("sar_signatures") != sar_signatures:
+            sar_complete = existing.get("stages", {}).get("sar", {}).get("status") == "complete"
+            sar_outputs_exist = any(output_dir.glob("SAR_Features_out_*.csv"))
+            if not sar_complete and not sar_outputs_exist:
+                # 允许先完成光学、后补 SAR；一旦已有 SAR 结果则必须换版本名。
+                existing["sar_signatures"] = sar_signatures
+                existing["sar_raw_dir"] = str(config.sar_raw_dir)
+                existing.pop("error", None)
+                existing["updated_at"] = _now_text()
+                _write_json(manifest_path, existing)
+            else:
+                mismatches["sar_signatures"] = {
+                    "existing": existing.get("sar_signatures"),
+                    "current": sar_signatures,
+                }
         if mismatches:
             raise ValueError(
                 "同一版本名对应的输入已经变化，为防止混入旧结果，请使用新的 --version。"
@@ -288,7 +361,11 @@ def create_index_run(config: Any, shp_value: str | Path, run_id: str, months: li
             "invalid_geometry_count": parcel_info["invalid_geometry_count"],
             "raw_dir": str(config.date_raw_dir),
             "raw_signatures": raw_signatures,
+            "sar_raw_dir": str(config.sar_raw_dir),
+            "sar_signatures": sar_signatures,
+            # 地块主景选择依赖当前 shp，因此最终月度镶嵌必须放在版本目录内。
             "process_dir": str(config.date_process_dir),
+            "mosaic_dir": str(output_dir / "mosaics"),
             "output_dir": str(output_dir),
             "stages": {},
         }
@@ -299,7 +376,9 @@ def create_index_run(config: Any, shp_value: str | Path, run_id: str, months: li
         shp_root=config.shp_root,
         index_runs_dir=config.index_runs_dir,
         process_dir=config.date_process_dir,
+        mosaic_dir=output_dir / "mosaics",
         raw_dir=config.date_raw_dir,
+        sar_raw_dir=config.sar_raw_dir,
         shp_path=shp_path,
         run_id=run_id,
         months=normalized_months,
@@ -308,20 +387,22 @@ def create_index_run(config: Any, shp_value: str | Path, run_id: str, months: li
         shp_hash=shp_hash,
         parcel_info=parcel_info,
         raw_signatures=raw_signatures,
+        sar_signatures=sar_signatures,
         manifest_path=manifest_path,
         manifest=manifest,
     )
 
 
 def update_raster_cache_manifest(context: IndexRunContext) -> Path:
-    """在光学阶段成功后登记共享镶嵌与对应原始数据版本。"""
-    cache_path = context.process_dir / "raster_cache_manifest.json"
+    """在光学阶段成功后登记当前 shp 版本的质量镶嵌及原始数据版本。"""
+    cache_path = context.mosaic_dir / "raster_cache_manifest.json"
     cache = _load_json(cache_path) or {"calc_version": context.calc_version, "months": {}}
     cache["calc_version"] = context.calc_version
+    cache["processing_config"] = context.manifest.get("processing_config", {})
     cache["updated_at"] = _now_text()
     months_payload = cache.setdefault("months", {})
     for month in context.months:
-        mosaic = context.process_dir / f"Optical_Mosaic_out_{month}.tif"
+        mosaic = context.mosaic_dir / f"Optical_Mosaic_out_{month}.tif"
         if mosaic.exists():
             months_payload[str(month)] = {
                 "raw_signature": context.raw_signatures.get(str(month)),

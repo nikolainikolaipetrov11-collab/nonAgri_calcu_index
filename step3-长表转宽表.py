@@ -6,20 +6,75 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
+import sys
 
 import pandas as pd
+
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.append(str(PROJECT_ROOT))
+from index_calcu_nonAgri.feature_schema import (  # noqa: E402
+    LEGACY_TO_SHORT,
+    WIDE_BASE_NAMES,
+    monthly_field_name,
+)
 
 
 # ============================================================================
 # 手动配置区
 # ============================================================================
-INPUT_CSV = Path("out_nonAgri\v2_corrected\Dynamic_TimeSeries_LongTable.csv")
-OUTPUT_CSV = Path("data/out/Train_LongFormat_HighConf_WideFormat.csv")
+INPUT_CSV = Path("data/raw\阈值分割结果.csv")
+OUTPUT_CSV = Path("temp")
 MONTHS = [4, 5, 6, 7, 8, 9, 10]
 
 
 ID_CANDIDATES = ["FID", "OBJECTID", "parcel_id"]
 REQUIRED_COLUMNS = ["parcel_id", "month"]
+EXTRA_WIDE_BASE_NAMES = {
+    "label": "label",
+    "conf": "conf",
+    "conf_veg": "cfVeg",
+    "conf_build": "cfBld",
+    "conf_water": "cfWat",
+    "conf_soil": "cfSoil",
+    # 迭代训练的来源、预测和核查字段。基础名最多6字符，确保追加 _M10
+    # 后仍满足 shapefile/dbf 的10字符限制；不要在写出阶段临时截断。
+    "row_fill": "rowFil",
+    "src_lbl": "srcLbl",
+    "src_conf": "srcCnf",
+    "src_valid": "srcVld",
+    "row_key": "rowKey",
+    "pred_lbl": "prdLbl",
+    "mdl_conf": "mdlCnf",
+    "snd_lbl": "sndLbl",
+    "snd_prob": "sndPrb",
+    "p_margin": "pMarg",
+    "p3_soil": "p3Soil",
+    "need_chk": "needCk",
+    "chk_rsn": "chkRsn",
+    "lab_src": "labSrc",
+    "smp_wgt": "smpWgt",
+    "pse_iter": "pseItr",
+    # 主动学习和多轮模型比较字段也可能作为该脚本输入，一并稳定缩写。
+    "human_lbl": "humLbl",
+    "is_query": "isQry",
+    "sel_order": "selOrd",
+    "sel_score": "selScr",
+    "al_munc": "alMunc",
+    "al_qual": "alQual",
+    "al_rank": "alRank",
+    "al_rare": "alRare",
+    "al_score": "alScr",
+    "chg_any": "chgAny",
+    "chg_cnt": "chgCnt",
+    "i1_conf": "i1Cnf",
+    "i1_marg": "i1Marg",
+    "i2_conf": "i2Cnf",
+    "i2_marg": "i2Marg",
+    "i3_conf": "i3Cnf",
+    "i3_marg": "i3Marg",
+}
 
 
 def resolve_manual_path(path: Path) -> Path:
@@ -62,6 +117,10 @@ def read_long_csv(input_path: Path) -> pd.DataFrame:
         raise ValueError(f"长表缺少必要字段：{missing}")
 
     df = df.copy()
+    df.rename(
+        columns={name: short for name, short in LEGACY_TO_SHORT.items() if name in df.columns},
+        inplace=True,
+    )
     df["parcel_id"] = (
         df["parcel_id"].astype(str).str.replace(r"\.0$", "", regex=True).str.strip()
     )
@@ -94,9 +153,49 @@ def choose_columns(df: pd.DataFrame) -> tuple[list[str], list[str], list[str]]:
     return id_columns, label_conf_columns, feature_columns
 
 
+def compact_month_field(column: str, month: int) -> str:
+    """生成稳定的 <=10 字符宽表名；未知超长字段必须显式配置，禁止自动截断。"""
+    if column in WIDE_BASE_NAMES:
+        return monthly_field_name(column, month)
+    base_name = EXTRA_WIDE_BASE_NAMES.get(column, column)
+    result = f"{base_name}_M{int(month)}"
+    if len(result) > 10:
+        raise ValueError(
+            f"字段 {column!r} 展开为 {result!r} 后超过10字符。"
+            "请在 EXTRA_WIDE_BASE_NAMES 中配置稳定缩写，不能依赖GIS自动截断。"
+        )
+    return result
+
+
+def validate_month_field_names(columns: list[str], months: list[int]) -> None:
+    """在开始拼宽表前一次检查全部字段，避免运行到中途才逐个发现问题。"""
+    missing_mappings: list[str] = []
+    generated: list[str] = []
+    for column in columns:
+        for month in months:
+            try:
+                generated.append(compact_month_field(column, month))
+            except ValueError:
+                missing_mappings.append(column)
+                break
+
+    if missing_mappings:
+        raise ValueError(
+            "下列字段追加月份后超过10字符，需在 EXTRA_WIDE_BASE_NAMES 中配置缩写："
+            f"{sorted(set(missing_mappings))}"
+        )
+
+    # DBF字段不区分大小写，因此按大写检查，避免大小写不同的缩写被GIS视为重名。
+    normalized = [name.upper() for name in generated]
+    duplicate = sorted({name for name in normalized if normalized.count(name) > 1})
+    if duplicate:
+        raise ValueError(f"月份字段缩写存在重名：{duplicate}")
+
+
 def build_wide_table(df: pd.DataFrame, months: list[int]) -> pd.DataFrame:
     id_columns, label_conf_columns, feature_columns = choose_columns(df)
     value_columns = [*label_conf_columns, *feature_columns]
+    validate_month_field_names(value_columns, months)
 
     # 如果同一个地块同一个月份出现多条记录，保留第一条。
     # step2 已按 conf 从高到低排序训练集，因此这里保留第一条通常就是更高置信度记录。
@@ -117,23 +216,28 @@ def build_wide_table(df: pd.DataFrame, months: list[int]) -> pd.DataFrame:
     for month in months:
         month_df = df.loc[df["month"] == month, ["parcel_id", *label_conf_columns]].copy()
         month_df = month_df.rename(
-            columns={column: f"{column}_M{month}" for column in label_conf_columns}
+            columns={column: compact_month_field(column, month) for column in label_conf_columns}
         )
         if label_conf_columns:
             wide_df = wide_df.merge(month_df, on="parcel_id", how="left")
-            output_order.extend(f"{column}_M{month}" for column in label_conf_columns)
+            output_order.extend(compact_month_field(column, month) for column in label_conf_columns)
 
-    # 再按月份输出 38 个遥感/纹理特征，与原始宽表的字段后缀规则保持一致。
+    # 再按月份输出遥感、纹理和质量字段；融合模式为47维业务特征。
     for month in months:
         month_df = df.loc[df["month"] == month, ["parcel_id", *feature_columns]].copy()
         month_df = month_df.rename(
-            columns={column: f"{column}_M{month}" for column in feature_columns}
+            columns={column: compact_month_field(column, month) for column in feature_columns}
         )
         if feature_columns:
             wide_df = wide_df.merge(month_df, on="parcel_id", how="left")
-            output_order.extend(f"{column}_M{month}" for column in feature_columns)
+            output_order.extend(compact_month_field(column, month) for column in feature_columns)
 
-    return wide_df.reindex(columns=output_order)
+    wide_df = wide_df.reindex(columns=output_order)
+    too_long = [column for column in wide_df.columns if len(str(column)) > 10]
+    duplicate = wide_df.columns[wide_df.columns.duplicated()].tolist()
+    if too_long or duplicate:
+        raise ValueError(f"宽表字段校验失败：超长={too_long}，重名={duplicate}")
+    return wide_df
 
 
 def long_to_wide_csv(input_path: Path, output_path: Path, months: list[int]) -> Path:

@@ -1,4 +1,4 @@
-"""按 shp 版本运行 GF-1 指数序列完整流程。
+r"""按 shp 版本运行 GF-1 + HH SAR 多源时序特征完整流程。
 
 示例：
     python index_calcu_nonAgri\run_index_pipeline.py ^
@@ -19,9 +19,10 @@ if str(PROJECT_ROOT) not in sys.path:
 from project_config import CONFIG
 from build_csv import build_mutation_tensor
 from build_long_csv import build_long_csv
+from extract_sar_nonAgri import extract_monthly_sar, get_sar_processing_config
 from extract_texture_nonAgri import extract_monthly_textures
 from feature_schema import CALC_VERSION
-from fenqutongji_nonAgri import main_pipeline
+from fenqutongji_nonAgri import get_optical_processing_config, main_pipeline
 from index_run_context import (
     create_index_run,
     update_raster_cache_manifest,
@@ -41,7 +42,7 @@ def _parse_months(value: str) -> list[int]:
 def _build_parser() -> argparse.ArgumentParser:
     full_months = ",".join(str(month) for month in CONFIG.get("processing", "full_months"))
     parser = argparse.ArgumentParser(
-        description="针对项目本地不同 shp，生成相互隔离且可追溯的 GF-1 指数序列版本。"
+        description="针对不同 shp，生成相互隔离且可追溯的光学-HH多源时序特征版本。"
     )
     parser.add_argument(
         "--shp",
@@ -61,9 +62,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--stage",
-        choices=["all", "optical", "texture", "assemble"],
+        choices=["all", "optical", "texture", "sar", "assemble"],
         default="all",
-        help="运行全部流程，或只运行光学、纹理、汇总阶段。",
+        help="运行全部流程，或只运行光学、纹理、SAR、汇总阶段。",
     )
     parser.add_argument(
         "--resume",
@@ -74,7 +75,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--rebuild-mosaic",
         type=_parse_months,
         default=[],
-        help="明确重建指定月份共享镶嵌，例如 4,5；通常不需要使用。",
+        help="明确重建当前版本指定月份的质量镶嵌，例如 4,5；通常不需要使用。",
     )
     parser.add_argument(
         "--check-only",
@@ -109,12 +110,12 @@ def _run_optical(context, forced_months: set[int]) -> None:
     context.mark_stage("optical", "running")
     main_pipeline(
         shp_path=context.shp_path,
-        process_dir=context.process_dir,
+        process_dir=context.mosaic_dir,
         out_dir=context.output_dir,
         raw_dir=context.raw_dir,
         months=context.months,
         source_metadata_factory=context.source_metadata,
-        # 共享镶嵌由用户维护；仅显式 --rebuild-mosaic 才允许重建已有 TIF。
+        # 质量镶嵌依赖当前 shp；仅显式 --rebuild-mosaic 才重建同版本已有 TIF。
         force_mosaic_months=forced_months,
     )
     expected = [context.output_dir / f"Optical_Features_out_{month}.csv" for month in context.months]
@@ -128,12 +129,12 @@ def _run_optical(context, forced_months: set[int]) -> None:
 
 
 def _run_texture(context) -> None:
-    mosaics = [context.process_dir / f"Optical_Mosaic_out_{month}.tif" for month in context.months]
-    _require_files(mosaics, "共享月度镶嵌")
+    mosaics = [context.mosaic_dir / f"Optical_Mosaic_out_{month}.tif" for month in context.months]
+    _require_files(mosaics, "当前版本月度质量镶嵌")
     context.mark_stage("texture", "running")
     extract_monthly_textures(
         shp_path=context.shp_path,
-        process_dir=context.process_dir,
+        process_dir=context.mosaic_dir,
         out_dir=context.output_dir,
         months=context.months,
         source_metadata_factory=context.source_metadata,
@@ -143,9 +144,38 @@ def _run_texture(context) -> None:
     context.mark_stage("texture", "complete", {"month_count": len(context.months)})
 
 
+def _run_sar(context) -> None:
+    """生成月度 HH 灰度代理特征；原始影像缺月时保留 NaN 和 sar_flag=16。"""
+    context.mark_stage("sar", "running")
+    outputs = extract_monthly_sar(
+        shp_path=context.shp_path,
+        sar_root=context.sar_raw_dir,
+        out_dir=context.output_dir,
+        cache_dir=context.output_dir / "sar_cache",
+        months=context.months,
+        source_metadata_factory=context.sar_source_metadata,
+    )
+    _require_files(outputs, "月度 SAR 特征")
+    missing_months = [
+        month for month in context.months if context.sar_signatures.get(str(month)) is None
+    ]
+    context.mark_stage(
+        "sar",
+        "complete",
+        {
+            "month_count": len(context.months),
+            "missing_months": missing_months,
+            "sar_mode": CONFIG.get("sar", "mode"),
+            "mapping_assumption": CONFIG.get("sar", "mapping_assumption"),
+        },
+    )
+
+
 def _run_assemble(context) -> None:
     optical = [context.output_dir / f"Optical_Features_out_{month}.csv" for month in context.months]
+    sar = [context.output_dir / f"SAR_Features_out_{month}.csv" for month in context.months]
     _require_files(optical, "汇总所需月度光学特征")
+    _require_files(sar, "汇总所需月度 SAR 特征")
     context.mark_stage("assemble", "running")
     long_csv = build_long_csv(
         input_dir=context.output_dir,
@@ -185,6 +215,10 @@ def run(args: argparse.Namespace) -> int:
         run_id=args.version,
         months=args.months,
         calc_version=CALC_VERSION,
+        processing_config={
+            "optical": get_optical_processing_config(),
+            "sar": get_sar_processing_config(),
+        },
     )
     _setup_run_log(context.output_dir)
 
@@ -202,24 +236,29 @@ def run(args: argparse.Namespace) -> int:
             f"[质量提示] 无效几何 {context.parcel_info['invalid_geometry_count']} 条："
             "将保留 parcel_id，特征写为 NaN 并标记 qa_flag=8。"
         )
-    print(f"共享镶嵌目录: {context.process_dir}")
+    print(f"当前版本质量镶嵌目录: {context.mosaic_dir}")
+    print(f"SAR 原始目录: {context.sar_raw_dir}")
     print(f"版本输出目录: {context.output_dir}")
     print(f"月份: {context.months}")
     print("=" * 72)
 
     if args.check_only:
         missing_raw = [month for month in context.months if context.raw_signatures.get(str(month)) is None]
-        if missing_raw:
+        missing_sar = [month for month in context.months if context.sar_signatures.get(str(month)) is None]
+        if missing_raw or missing_sar:
             print(
                 f"[检查未通过] 原始影像目录 {context.raw_dir} 中缺少这些月份的 .dat 文件："
                 f"{missing_raw}"
             )
-            print("SHP 校验已经完成；补齐原始数据后可继续使用该版本名重新检查。")
+            print(f"[检查未通过] SAR 目录 {context.sar_raw_dir} 缺少月份：{missing_sar}")
+            print("SHP 校验已经完成；补齐数据后可继续使用该版本名重新检查。")
             return 1
-        print("[检查完成] SHP、parcel_id、几何、版本名和来源清单均通过校验，未计算指数。")
+        print("[检查完成] SHP、光学、SAR、版本名和来源清单均通过校验，未计算特征。")
         return 0
 
     final_outputs = [
+        *[context.mosaic_dir / f"Optical_Mosaic_out_{month}.tif" for month in context.months],
+        *[context.output_dir / f"SAR_Features_out_{month}.csv" for month in context.months],
         context.output_dir / "Dynamic_TimeSeries_LongTable.csv",
         context.output_dir / "Dynamic_TimeSeries_WideTable_Mutation.csv",
         context.output_dir / "Dynamic_TimeSeries_Tensor.npy",
@@ -240,10 +279,15 @@ def run(args: argparse.Namespace) -> int:
             _run_optical(context, forced_months)
         if args.stage in {"all", "texture"}:
             _run_texture(context)
+        if args.stage in {"all", "sar"}:
+            _run_sar(context)
         if args.stage in {"all", "assemble"}:
             _run_assemble(context)
         stage_states = context.manifest.get("stages", {})
-        if all(stage_states.get(name, {}).get("status") == "complete" for name in ["optical", "texture", "assemble"]):
+        if all(
+            stage_states.get(name, {}).get("status") == "complete"
+            for name in ["optical", "texture", "sar", "assemble"]
+        ):
             context.mark_complete()
         print(f"[完成] 当前版本结果：{context.output_dir}")
         return 0

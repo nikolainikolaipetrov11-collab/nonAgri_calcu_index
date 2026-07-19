@@ -31,6 +31,11 @@ from feature_schema import (
     short_feature_name,
     validate_schema,
 )
+from quality_mosaic import (
+    FINAL_BAND_DESCRIPTIONS,
+    QualityMosaicConfig,
+    build_parcel_quality_mosaic,
+)
 
 # ==========================================
 # 0. 基础路径与性能配置
@@ -49,6 +54,7 @@ RAW_DIR = str(CONFIG.date_raw_dir)
 CHUNK_SIZE = CONFIG.get("processing", "chunk_size")
 MAX_WORKERS = CONFIG.get("processing", "max_workers")
 MOSAIC_CHUNK_SIZE = CONFIG.get("processing", "mosaic_chunk_size")
+QUALITY_CHUNK_SIZE = CONFIG.get("processing", "quality_chunk_size")
 FULL_MONTHS = [int(month) for month in CONFIG.get("processing", "full_months")]
 
 REFLECTANCE_SCALE = float(CONFIG.get("indices", "reflectance_scale"))
@@ -58,9 +64,20 @@ REFLECTANCE_MAX = float(CONFIG.get("indices", "reflectance_max"))
 MIN_STATS_PIXELS = max(3, int(CONFIG.get("indices", "min_stats_pixels")))
 MIN_COVERAGE = float(CONFIG.get("indices", "min_coverage"))
 MIN_INDEX_VALID = float(CONFIG.get("indices", "min_index_valid"))
+PRIMARY_FULL_COVERAGE = float(CONFIG.get("indices", "primary_full_coverage"))
+CLOUD_BRIGHTNESS = float(CONFIG.get("indices", "cloud_brightness"))
+CLOUD_WHITENESS = float(CONFIG.get("indices", "cloud_whiteness"))
+CLOUD_NIR_MIN = float(CONFIG.get("indices", "cloud_nir_min"))
+CLOUD_NDVI_MAX = float(CONFIG.get("indices", "cloud_ndvi_max"))
+QUALITY_PREVIEW_SIZE = int(CONFIG.get("indices", "quality_preview_size"))
+QUALITY_MIN_OVERLAP = int(CONFIG.get("indices", "quality_min_overlap"))
+RADIOMETRIC_SIGMA = float(CONFIG.get("indices", "radiometric_sigma"))
+LOW_RADIOMETRIC_SCORE = float(CONFIG.get("indices", "low_radiometric_score"))
+MAX_MIX_RATIO = float(CONFIG.get("indices", "max_mix_ratio"))
+MAX_CLOUD_RATIO = float(CONFIG.get("indices", "max_cloud_ratio"))
 
 CORE_QUALITY_INDICES = {"NDVI", "EVI", "GCVI", "SAVI", "NDWI"}
-BAND_DESCRIPTIONS = [
+LEGACY_BAND_DESCRIPTIONS = [
     "NDVI",
     "EVI",
     "GCVI",
@@ -71,6 +88,35 @@ BAND_DESCRIPTIONS = [
     "NIR_REF",
     "SRC_VALID",
 ]
+
+QUALITY_MOSAIC_CONFIG = QualityMosaicConfig(
+    reflectance_scale=REFLECTANCE_SCALE,
+    input_nodata=INPUT_NODATA,
+    reflectance_min=REFLECTANCE_MIN,
+    reflectance_max=REFLECTANCE_MAX,
+    chunk_size=max(256, int(QUALITY_CHUNK_SIZE)),
+    preview_size=max(64, int(QUALITY_PREVIEW_SIZE)),
+    full_coverage=float(np.clip(PRIMARY_FULL_COVERAGE, 0.0, 1.0)),
+    cloud_brightness=CLOUD_BRIGHTNESS,
+    cloud_whiteness=CLOUD_WHITENESS,
+    cloud_nir_min=CLOUD_NIR_MIN,
+    cloud_ndvi_max=CLOUD_NDVI_MAX,
+    radiometric_sigma=max(RADIOMETRIC_SIGMA, 1e-3),
+    min_overlap_pixels=max(10, QUALITY_MIN_OVERLAP),
+)
+
+
+def get_optical_processing_config():
+    """返回会改变质量镶嵌或地块统计结果的全部参数，供版本清单核对。"""
+    return {
+        "quality_mosaic": vars(QUALITY_MOSAIC_CONFIG),
+        "min_stats_pixels": MIN_STATS_PIXELS,
+        "min_coverage": MIN_COVERAGE,
+        "min_index_valid": MIN_INDEX_VALID,
+        "low_radiometric_score": LOW_RADIOMETRIC_SCORE,
+        "max_mix_ratio": MAX_MIX_RATIO,
+        "max_cloud_ratio": MAX_CLOUD_RATIO,
+    }
 
 validate_schema(FULL_MONTHS)
 
@@ -145,7 +191,7 @@ def calculate_gf1_indices(input_dat, output_tif):
                     source_type="single_scene_indices",
                     reflectance_scale=str(REFLECTANCE_SCALE),
                 )
-                for band_index, description in enumerate(BAND_DESCRIPTIONS, start=1):
+                for band_index, description in enumerate(LEGACY_BAND_DESCRIPTIONS, start=1):
                     dst.set_band_description(band_index, description)
 
                 for row_off in range(0, img_height, CHUNK_SIZE):
@@ -306,7 +352,7 @@ def memory_safe_mosaic(src_paths, out_path, chunk_size=4096):
                 max_grid_phase=f"{max_grid_phase:.6f}",
                 reflectance_scale=str(REFLECTANCE_SCALE),
             )
-            for band_index, description in enumerate(BAND_DESCRIPTIONS, start=1):
+            for band_index, description in enumerate(LEGACY_BAND_DESCRIPTIONS, start=1):
                 dst.set_band_description(band_index, description)
 
             for row_off in range(0, height, chunk_size):
@@ -374,6 +420,10 @@ def _empty_feature_result(parcel_id, parcel_pixel_count=0, qa_flag=8):
         "px_cover": 0,
         "cov_ratio": 0.0,
         "idx_valid": 0.0,
+        "src_n": 0,
+        "mix_ratio": 0.0,
+        "rad_score": 0.0,
+        "cld_ratio": 0.0,
         "qa_flag": int(qa_flag),
     }
     for feature_name in OPTICAL_FEATURES:
@@ -400,21 +450,42 @@ def _extract_chunk(args):
                 try:
                     parcel_pixel_count = _estimate_parcel_pixel_count(geom, src)
                     out_image, _ = mask(src, [geom], crop=True, filled=False)
-                    if out_image.shape[0] < 9:
+                    if out_image.shape[0] < len(FINAL_BAND_DESCRIPTIONS):
                         results.append(_empty_feature_result(pid, parcel_pixel_count, qa_flag=8))
                         continue
 
-                    coverage_data = out_image[8]
-                    covered_pixel_count = int(_valid_pixel_values(coverage_data).size)
+                    source_data = out_image[8]
+                    quality_data = out_image[9]
+                    source_values = _valid_pixel_values(source_data)
+                    covered_pixel_count = int(source_values.size)
                     if parcel_pixel_count == 0 and covered_pixel_count > 0:
                         parcel_pixel_count = covered_pixel_count
                     coverage_ratio = covered_pixel_count / parcel_pixel_count if parcel_pixel_count > 0 else 0.0
+
+                    if source_values.size:
+                        source_ids, source_counts = np.unique(source_values.astype(np.int32), return_counts=True)
+                        source_count = int(len(source_ids))
+                        dominant_count = int(source_counts.max())
+                        mix_ratio = 1.0 - dominant_count / covered_pixel_count
+                    else:
+                        source_count = 0
+                        mix_ratio = 0.0
+
+                    quality_values = _valid_pixel_values(quality_data)
+                    positive_quality = quality_values[quality_values > 0]
+                    radiometric_score = float(np.mean(positive_quality)) if positive_quality.size else 0.0
+                    cloud_pixels = int(np.isclose(quality_values, -1.0, atol=1e-6).sum())
+                    cloud_ratio = cloud_pixels / parcel_pixel_count if parcel_pixel_count > 0 else 0.0
 
                     res = {
                         "parcel_id": pid,
                         "px_total": int(parcel_pixel_count),
                         "px_cover": int(covered_pixel_count),
                         "cov_ratio": float(np.clip(coverage_ratio, 0.0, 1.0)),
+                        "src_n": source_count,
+                        "mix_ratio": float(np.clip(mix_ratio, 0.0, 1.0)),
+                        "rad_score": float(np.clip(radiometric_score, 0.0, 1.0)),
+                        "cld_ratio": float(np.clip(cloud_ratio, 0.0, 1.0)),
                     }
                     core_valid_ratios = []
 
@@ -460,6 +531,12 @@ def _extract_chunk(args):
                         qa_flag |= 2
                     if covered_pixel_count < MIN_STATS_PIXELS:
                         qa_flag |= 4
+                    if res["rad_score"] < LOW_RADIOMETRIC_SCORE:
+                        qa_flag |= 32
+                    if res["mix_ratio"] > MAX_MIX_RATIO:
+                        qa_flag |= 64
+                    if res["cld_ratio"] > MAX_CLOUD_RATIO:
+                        qa_flag |= 128
                     res["qa_flag"] = qa_flag
                 except Exception:
                     # 8 表示裁剪或统计异常。保留 NaN 和质量标记，后续可定位地块，不伪造为真实 0。
@@ -504,17 +581,21 @@ def extract_optical_features(shp_path, tif_path, output_csv, source_metadata=Non
     metadata = {
         "calc_version": CALC_VERSION,
         "reflectance_scale": REFLECTANCE_SCALE,
-        "mosaic_mode": "first_valid_vector",
+        "mosaic_mode": "parcel_primary_quality_fill",
         "grid_align": "reference_nearest",
         "min_stats_pixels": MIN_STATS_PIXELS,
         "min_coverage": MIN_COVERAGE,
         "min_index_valid": MIN_INDEX_VALID,
+        "low_radiometric_score": LOW_RADIOMETRIC_SCORE,
+        "max_mix_ratio": MAX_MIX_RATIO,
+        "max_cloud_ratio": MAX_CLOUD_RATIO,
+        "quality_config": vars(QUALITY_MOSAIC_CONFIG),
         "row_count": int(len(final_df)),
         "quality_fields": OPTICAL_QUALITY_FIELDS,
         "feature_count": len(OPTICAL_FEATURES),
         "features": OPTICAL_FEATURES,
     }
-    # 记录 shp 指纹、运行版本和共享镶嵌身份，避免切换 shp 后误跳过旧 CSV。
+    # 记录 shp 指纹、运行版本和质量镶嵌身份，避免误跳过其他版本的旧 CSV。
     if source_metadata:
         metadata.update(source_metadata)
     Path(output_csv).with_suffix(".meta.json").write_text(
@@ -540,11 +621,15 @@ def _feature_output_is_current(csv_path, source_metadata=None):
         columns == expected
         and metadata.get("calc_version") == CALC_VERSION
         and metadata.get("reflectance_scale") == REFLECTANCE_SCALE
-        and metadata.get("mosaic_mode") == "first_valid_vector"
+        and metadata.get("mosaic_mode") == "parcel_primary_quality_fill"
         and metadata.get("grid_align") == "reference_nearest"
         and metadata.get("min_stats_pixels") == MIN_STATS_PIXELS
         and metadata.get("min_coverage") == MIN_COVERAGE
         and metadata.get("min_index_valid") == MIN_INDEX_VALID
+        and metadata.get("low_radiometric_score") == LOW_RADIOMETRIC_SCORE
+        and metadata.get("max_mix_ratio") == MAX_MIX_RATIO
+        and metadata.get("max_cloud_ratio") == MAX_CLOUD_RATIO
+        and metadata.get("quality_config") == vars(QUALITY_MOSAIC_CONFIG)
     )
     if not parameters_current:
         return False
@@ -554,22 +639,31 @@ def _feature_output_is_current(csv_path, source_metadata=None):
 
 
 def _mosaic_is_current(tif_path):
-    """判断现有镶嵌能否直接供当前地块统计使用。
-
-    月度镶嵌是与 shp 无关的共享成果。用户已明确负责保证 process 目录中现有
-    ``Optical_Mosaic_out_月份.tif`` 的来源和质量，因此这里不再因版本标签、
-    原始数据签名或反射率参数变化自动重建，只检查文件可读且具有当前流程需要的
-    9 个波段。需要主动重建时仍可使用 ``--rebuild-mosaic``。
-    """
+    """只复用当前 10 波段、当前算法版本的地块质量镶嵌。"""
     path = Path(tif_path)
     if not path.exists() or path.stat().st_size == 0:
         return False
     try:
         with rasterio.open(path) as src:
-            if src.count != 9:
+            tags = src.tags()
+            if src.count != len(FINAL_BAND_DESCRIPTIONS):
                 logging.warning(
-                    f"  [不能复用] 已有镶嵌波段数为 {src.count}，当前流程需要 9 波段：{path}"
+                    f"  [不能复用] 已有镶嵌波段数为 {src.count}，"
+                    f"当前流程需要 {len(FINAL_BAND_DESCRIPTIONS)} 波段：{path}"
                 )
+                return False
+            if tags.get("calc_ver") != CALC_VERSION:
+                logging.warning(f"  [不能复用] 镶嵌算法版本已变化：{path}")
+                return False
+            if tags.get("mosaic_mode") != "parcel_primary_quality_fill":
+                logging.warning(f"  [不能复用] 镶嵌选景模式不是地块主景质量模式：{path}")
+                return False
+            try:
+                stored_config = json.loads(tags.get("quality_config", "{}"))
+            except json.JSONDecodeError:
+                stored_config = {}
+            if stored_config != vars(QUALITY_MOSAIC_CONFIG):
+                logging.warning(f"  [不能复用] 质量筛选参数已经变化：{path}")
                 return False
             return True
     except Exception as exc:
@@ -618,7 +712,7 @@ def main_pipeline(
     source_metadata_factory=None,
     force_mosaic_months=None,
 ):
-    """计算共享月度镶嵌，并为指定 shp 输出逐月光学特征。
+    """计算当前 shp 版本的月度质量镶嵌，并输出逐月光学特征。
 
     所有参数均保留默认值，因此旧的直接运行方式仍然可用；统一版本入口会显式传入
     shp、版本输出目录和月份，从而实现不同地块数据之间的结果隔离。
@@ -635,7 +729,7 @@ def main_pipeline(
     logging.info("=" * 65)
     logging.info(f"GF-1 原始影像读取目录: {raw_dir}")
     logging.info(f"地块矢量 shp: {shp_path}")
-    logging.info(f"共享镶嵌结果目录: {process_dir}")
+    logging.info(f"当前版本质量镶嵌目录: {process_dir}")
     logging.info(f"当前版本特征输出目录: {out_dir}")
     logging.info(f"反射率缩放系数: {REFLECTANCE_SCALE}")
 
@@ -662,9 +756,6 @@ def main_pipeline(
         mosaic_tif_path = os.path.join(process_dir, f"Optical_Mosaic_{month_token}.tif")
         out_csv_path = os.path.join(out_dir, f"Optical_Features_{month_token}.csv")
 
-        month_str = str(month)
-        month_temp_dir = os.path.join(process_dir, f"out_tif_{month_str}")
-
         source_metadata = (
             source_metadata_factory(month, Path(mosaic_tif_path))
             if source_metadata_factory is not None
@@ -672,55 +763,38 @@ def main_pipeline(
         )
 
         if month not in force_mosaic_months and _feature_output_is_current(out_csv_path, source_metadata):
-            logging.info(f"  [跳过] {month} 月 v2 特征和版本元数据均完整。")
+            logging.info(f"  [跳过] {month} 月 v4 光学特征和版本元数据均完整。")
             continue
 
         if month not in force_mosaic_months and _mosaic_is_current(mosaic_tif_path):
             logging.info(
-                f"  [直接复用] 已发现 {month} 月 9 波段镶嵌，不再生成 out_tif_{month}，"
-                "直接提取当前 shp 的地块特征。"
+                f"  [直接复用] 已发现 {month} 月当前版本 10 波段质量镶嵌，"
+                "直接提取地块特征。"
             )
         else:
             if month in force_mosaic_months:
-                logging.info(f"  [明确重建] 已通过 --rebuild-mosaic 指定 {month} 月，将重建共享镶嵌。")
+                logging.info(f"  [明确重建] 已通过 --rebuild-mosaic 指定 {month} 月，将重建质量镶嵌。")
             dat_files = sorted(glob.glob(os.path.join(folder_path, '*.dat')))
             if not dat_files:
                 logging.error(f"  [失败] {month} 月目录没有 .dat 文件：{folder_path}")
                 continue
 
-            os.makedirs(month_temp_dir, exist_ok=True)
+            logging.info(
+                f"  [1/2] 自动评估 {len(dat_files)} 景影像，为每个地块选择主景并补齐缺口..."
+            )
+            summary = build_parcel_quality_mosaic(
+                dat_files,
+                shp_path,
+                mosaic_tif_path,
+                QUALITY_MOSAIC_CONFIG,
+                CALC_VERSION,
+            )
+            logging.info(
+                "      [√] 10 波段地块质量镶嵌完成；"
+                f"未生成单景指数 TIFF：{summary['mosaic_path']}"
+            )
 
-            month_tif_list = []
-            logging.info(f"  [1/3] 启动多进程解算，临时文件将收纳至: {month_temp_dir} ...")
-            futures_map = {}
-            with ProcessPoolExecutor(max_workers=MAX_WORKERS) as executor:
-                for dat in dat_files:
-                    basename = os.path.basename(dat).replace('.dat', '')
-                    out_tif = os.path.join(month_temp_dir, f"Temp_{basename}_indices.tif")
-                    future = executor.submit(calculate_gf1_indices, dat, out_tif)
-                    futures_map[future] = basename
-
-                for future in as_completed(futures_map):
-                    basename = futures_map[future]
-                    out_tif, success, error_msg = future.result()
-                    if success:
-                        month_tif_list.append(out_tif)
-                        logging.info(f"      [√] 解算完成: {basename[:25]}...")
-                    else:
-                        logging.error(f"      [X] 解算失败: {error_msg}")
-
-            if not month_tif_list:
-                logging.error(f"  [失败] {month} 月所有影像均解算失败，未生成镶嵌。")
-                continue
-            month_tif_list.sort()
-            logging.info(f"  [2/3] 启动同源整组 first-valid 镶嵌（合并 {len(month_tif_list)} 景影像）...")
-            memory_safe_mosaic(month_tif_list, mosaic_tif_path, chunk_size=MOSAIC_CHUNK_SIZE)
-            logging.info("      [√] 同源整组 first-valid 镶嵌完成！")
-
-            # 按项目安全要求不批量删除临时文件；确认 v2 结果后可由用户手动处理。
-            logging.info(f"      [提示] 临时单景指数 tif 已保留: {month_temp_dir}")
-
-        logging.info(f"  [3/3] 正在提取 7 类光学指数、覆盖率和有效性字段...")
+        logging.info(f"  [2/2] 正在提取 7 类光学指数、来源和质量字段...")
         # 镶嵌可能刚刚生成，因此此处重新取得身份标记再写入 CSV 元数据。
         source_metadata = (
             source_metadata_factory(month, Path(mosaic_tif_path))
@@ -728,7 +802,7 @@ def main_pipeline(
             else None
         )
         extract_optical_features(shp_path, mosaic_tif_path, out_csv_path, source_metadata)
-        logging.info(f"  [√] {month} 月 v2 光学特征已生成。")
+        logging.info(f"  [√] {month} 月 v4 光学特征已生成。")
 
 
 if __name__ == "__main__":

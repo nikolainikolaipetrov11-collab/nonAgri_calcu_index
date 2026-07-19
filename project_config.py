@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any
@@ -90,6 +91,12 @@ def _env_float_list(name: str, default: list[float]) -> list[float]:
     return parsed or default
 
 
+def _env_choice(name: str, default: str, choices: set[str]) -> str:
+    """读取枚举配置；填写错误时使用默认值，避免隐式切换处理口径。"""
+    value = os.environ.get(name, default).strip().lower()
+    return value if value in choices else default
+
+
 class ProjectConfig:
     """集中管理本项目脚本需要使用的路径和处理参数。"""
 
@@ -117,13 +124,15 @@ class ProjectConfig:
             "NONAGRI_PROCESS_DIR",
             self.feature_calc_dir / "process",
         )
-        # 共享镶嵌只依赖原始影像；不同 shp 的地块统计结果写入独立版本目录。
+        # 保留旧版 process 路径用于兼容；v4 地块主景质量镶嵌写入各版本 mosaics 目录。
         self.index_runs_dir = _env_path(
             "NONAGRI_INDEX_RUNS_DIR",
             self.date_out_non_agri_dir / "index_runs",
         )
 
         self.raw_data_dir = _env_path("NONAGRI_RAW_DATA_DIR", self.project_root / "data" / "raw")
+        # SAR 与阈值分割结果共同放在项目 data/raw 下；路径仍可通过环境变量临时覆盖。
+        self.sar_raw_dir = _env_path("NONAGRI_SAR_DIR", self.raw_data_dir / "sar")
         self.raw_export_wide_csv = _env_path(
             "NONAGRI_RAW_EXPORT_CSV",
             self.raw_data_dir / "Export_Output.csv",
@@ -181,6 +190,14 @@ class ProjectConfig:
             "NONAGRI_FEATURE_MANIFEST",
             self.feature_calc_dir / "feature_manifest.json",
         )
+        # 显式路径必须始终优先。只有用户没有指定路径时，自训练才允许从
+        # index_runs 中自动选择已完整完成、并且对应当前 SHP 的最新47维版本。
+        self._feature_path_explicit = bool(
+            os.environ.get("NONAGRI_FEATURE_DIR")
+            or os.environ.get("NONAGRI_FEATURE_LONG_CSV")
+        )
+        self.requested_feature_run = os.environ.get("NONAGRI_FEATURE_RUN", "").strip()
+        self.feature_run_id: str | None = None
 
         self.parcel_shp = self._detect_parcel_shp()
 
@@ -190,6 +207,8 @@ class ProjectConfig:
             "processing": {
                 "chunk_size": _env_int("NONAGRI_CHUNK_SIZE", 1024),
                 "mosaic_chunk_size": _env_int("NONAGRI_MOSAIC_CHUNK_SIZE", 4096),
+                # 质量镶嵌同时保留 4 波段反射率和 10 波段输出，默认块不宜过大。
+                "quality_chunk_size": _env_int("NONAGRI_QUALITY_CHUNK_SIZE", 1024),
                 "max_workers": _env_int("NONAGRI_MAX_WORKERS", default_workers),
                 "full_months": [4, 5, 6, 7, 8, 9, 10],
             },
@@ -203,11 +222,53 @@ class ProjectConfig:
                 "min_stats_pixels": _env_int("NONAGRI_MIN_STATS_PIXELS", 9),
                 "min_coverage": _env_float("NONAGRI_MIN_COVERAGE", 0.80),
                 "min_index_valid": _env_float("NONAGRI_MIN_INDEX_VALID", 0.80),
+                # 一景基本完整覆盖地块后，才进入有效率、辐射质量和清晰度排序。
+                "primary_full_coverage": _env_float("NONAGRI_PRIMARY_FULL_COVERAGE", 0.98),
+                # 只掩膜非常明显的亮白云；薄云和云影留给质量分及后续 SAR 处理。
+                "cloud_brightness": _env_float("NONAGRI_CLOUD_BRIGHTNESS", 0.45),
+                "cloud_whiteness": _env_float("NONAGRI_CLOUD_WHITENESS", 0.25),
+                "cloud_nir_min": _env_float("NONAGRI_CLOUD_NIR_MIN", 0.25),
+                "cloud_ndvi_max": _env_float("NONAGRI_CLOUD_NDVI_MAX", 0.35),
+                # 低分辨率预览只用于景间质量比较，不参与最终指数值计算。
+                "quality_preview_size": _env_int("NONAGRI_QUALITY_PREVIEW_SIZE", 512),
+                "quality_min_overlap": _env_int("NONAGRI_QUALITY_MIN_OVERLAP", 100),
+                # 对重叠区相对偏暗的容忍尺度（对数反射率）；越小越严格。
+                "radiometric_sigma": _env_float("NONAGRI_RADIOMETRIC_SIGMA", 0.18),
+                "low_radiometric_score": _env_float("NONAGRI_LOW_RAD_SCORE", 0.60),
+                "max_mix_ratio": _env_float("NONAGRI_MAX_MIX_RATIO", 0.20),
+                "max_cloud_ratio": _env_float("NONAGRI_MAX_CLOUD_RATIO", 0.05),
             },
             "texture": {
                 "min_pixels": _env_int("NONAGRI_TEX_MIN_PIXELS", 9),
                 "levels": _env_int("NONAGRI_TEX_LEVELS", 32),
                 "distances": _env_int_list("NONAGRI_TEX_DISTANCES", [1, 2]),
+            },
+            "sar": {
+                # 当前成果为采用统一灰度映射假设的 8 位 HH 代理，不能解释为 dB/Sigma0。
+                "mode": "byte_gray_proxy",
+                "mapping_assumption": "fixed_4_10_user_assumed",
+                "input_nodata": _env_optional_float("NONAGRI_SAR_NODATA", None),
+                "levels": _env_int("NONAGRI_SAR_LEVELS", 32),
+                "distances": _env_int_list("NONAGRI_SAR_DISTANCES", [1, 2]),
+                "min_stats_pixels": _env_int("NONAGRI_SAR_MIN_STATS", 9),
+                "min_texture_pixels": _env_int("NONAGRI_SAR_MIN_TEXTURE", 25),
+                "min_coverage": _env_float("NONAGRI_SAR_MIN_COVERAGE", 0.80),
+                "saturation_value": _env_int("NONAGRI_SAR_SAT_VALUE", 255),
+                "max_saturation": _env_float("NONAGRI_SAR_MAX_SAT", 0.10),
+                "max_zero_ratio": _env_float("NONAGRI_SAR_MAX_ZERO", 0.25),
+                "crop_buffer_pixels": _env_int("NONAGRI_SAR_CROP_BUFFER", 2),
+                # 下列光学/纹理阈值仅为旧版清单兼容保留；v2.0 相对水分算法
+                # 使用同一地块全部有效 HH 月份，不再根据这些阈值过滤。
+                "wet_ndvi_max": _env_float("NONAGRI_SAR_WET_NDVI", 0.25),
+                "wet_savi_max": _env_float("NONAGRI_SAR_WET_SAVI", 0.20),
+                "wet_ndwi_max": _env_float("NONAGRI_SAR_WET_NDWI", 0.10),
+                "wet_texture_quantile": _env_float("NONAGRI_SAR_WET_TEX_Q", 0.70),
+                "wet_min_months": _env_int("NONAGRI_SAR_WET_MIN_MONTHS", 3),
+                "wet_min_span": _env_float("NONAGRI_SAR_WET_MIN_SPAN", 5.0),
+                # 常规灰度图中亮值表示强回波；若工作站成果方向相反可显式切换。
+                "wet_direction": _env_choice(
+                    "NONAGRI_SAR_WET_DIRECTION", "high", {"high", "low"}
+                ),
             },
             "quality": {
                 "min_quality": _env_float("NONAGRI_MIN_QUALITY", 0.05),
@@ -218,6 +279,10 @@ class ProjectConfig:
                 "min_samples_leaf": _env_int("NONAGRI_RF_MIN_LEAF", 3),
                 "high_confidence_threshold": _env_float("NONAGRI_HIGH_CONF_THRESHOLD", 0.80),
                 "high_confidence_margin": _env_float("NONAGRI_HIGH_CONF_MARGIN", 0.30),
+                # fusion=47维多源特征；optical=保留原38维基线用于消融对照。
+                "feature_set": _env_choice(
+                    "NONAGRI_FEATURE_SET", "fusion", {"fusion", "optical"}
+                ),
             },
             "self_training": {
                 # 初始阈值
@@ -340,7 +405,130 @@ class ProjectConfig:
         errors: list[str] = []
         if not self.threshold_result_csv.exists():
             errors.append(f"阈值分割结果 CSV 不存在：{self.threshold_result_csv}")
+        if self.get("model", "feature_set") == "fusion":
+            # 新版指数流程把每套 SHP 的成果放在 index_runs/<版本名>；旧默认目录
+            # v2_corrected 只为兼容保留。训练时自动发现版本，避免用户每次手动改路径。
+            self.resolve_self_training_feature_run()
+            if not self.feature_long_csv.exists():
+                requested = (
+                    f"请求的版本 NONAGRI_FEATURE_RUN={self.requested_feature_run!r} 不可用；"
+                    if self.requested_feature_run
+                    else "没有发现可自动使用的完整版本；"
+                )
+                errors.append(
+                    "多源模式的47维长表不存在："
+                    f"{self.feature_long_csv}。{requested}可设置 NONAGRI_FEATURE_RUN 为版本名，"
+                    "或设置 NONAGRI_FEATURE_LONG_CSV 指向版本结果；"
+                    "仅做38维基线时可设置 NONAGRI_FEATURE_SET=optical。"
+                )
         return errors
+
+    def resolve_self_training_feature_run(self) -> Path | None:
+        """解析融合训练版本；显式路径优先，自动选择只处理新版版本目录。"""
+        if self.get("model", "feature_set") != "fusion" or self._feature_path_explicit:
+            return self.feature_long_csv.parent if self.feature_long_csv.exists() else None
+        selected = self._select_completed_feature_run()
+        if selected is not None:
+            self._apply_feature_run(selected)
+        return selected
+
+    def _select_completed_feature_run(self) -> Path | None:
+        """查找与当前 SHP 对应、结构完整的最新47维版本目录。
+
+        自动选择只在没有显式 FEATURE_DIR/FEATURE_LONG_CSV 时使用。候选版本必须：
+        运行状态为 complete、月份完整、包含九个 HH 业务字段，并且长表非空。
+        """
+        root = self.index_runs_dir.resolve()
+        if not root.exists():
+            return None
+
+        if self.requested_feature_run:
+            requested = (root / self.requested_feature_run).resolve()
+            try:
+                requested.relative_to(root)
+            except ValueError:
+                return None
+            return requested if self._is_compatible_feature_run(requested) else None
+
+        candidates = [
+            directory
+            for directory in root.iterdir()
+            if directory.is_dir() and self._is_compatible_feature_run(directory)
+        ]
+        if not candidates:
+            return None
+        # 长表可能在 assemble --resume 后更新，使用其修改时间比目录时间更可靠。
+        return max(
+            candidates,
+            key=lambda directory: (
+                directory.joinpath("Dynamic_TimeSeries_LongTable.csv").stat().st_mtime,
+                directory.name,
+            ),
+        )
+
+    def _is_compatible_feature_run(self, run_dir: Path) -> bool:
+        """验证版本来源和字段结构，防止训练误读另一套 SHP 或旧版特征。"""
+        run_manifest_path = run_dir / "run_manifest.json"
+        feature_manifest_path = run_dir / "feature_manifest.json"
+        long_csv = run_dir / "Dynamic_TimeSeries_LongTable.csv"
+        if not (
+            run_manifest_path.is_file()
+            and feature_manifest_path.is_file()
+            and long_csv.is_file()
+            and long_csv.stat().st_size > 0
+        ):
+            return False
+        try:
+            run_manifest = json.loads(run_manifest_path.read_text(encoding="utf-8"))
+            feature_manifest = json.loads(feature_manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+
+        if run_manifest.get("status") != "complete":
+            return False
+        expected_months = sorted(int(month) for month in self.get("processing", "full_months"))
+        try:
+            run_months = sorted(int(month) for month in run_manifest.get("months", []))
+        except (TypeError, ValueError):
+            return False
+        if run_months != expected_months:
+            return False
+
+        manifest_shp = run_manifest.get("shp_path")
+        if not manifest_shp:
+            return False
+        manifest_shp_path = Path(str(manifest_shp))
+        if not manifest_shp_path.is_absolute():
+            manifest_shp_path = self.project_root / manifest_shp_path
+        if os.path.normcase(str(manifest_shp_path.resolve())) != os.path.normcase(
+            str(self.parcel_shp.resolve())
+        ):
+            return False
+
+        required_sar = {
+            "HH_mn",
+            "HH_md",
+            "HH_cv",
+            "HH_95",
+            "HH_con",
+            "HH_ent",
+            "HH_hom",
+            "HH_cor",
+            "HH_wet",
+        }
+        features = set(feature_manifest.get("features", []))
+        return feature_manifest.get("feature_count") == 47 and required_sar.issubset(features)
+
+    def _apply_feature_run(self, run_dir: Path) -> None:
+        """把训练相关路径统一切换到同一版本，避免长表和清单跨版本混用。"""
+        selected = run_dir.resolve()
+        self.feature_calc_dir = selected
+        self.feature_long_csv = selected / "Dynamic_TimeSeries_LongTable.csv"
+        self.feature_wide_csv = selected / "Dynamic_TimeSeries_WideTable_Mutation.csv"
+        self.feature_tensor_npy = selected / "Dynamic_TimeSeries_Tensor.npy"
+        self.feature_quality_npy = selected / "Dynamic_TimeSeries_Quality.npy"
+        self.feature_manifest_json = selected / "feature_manifest.json"
+        self.feature_run_id = selected.name
 
     def _validate_common_inputs(self) -> list[str]:
         errors: list[str] = []
@@ -389,6 +577,7 @@ class ProjectConfig:
             f"test_root = {self.test_root}",
             f"date_root = {self.date_root}",
             f"date_raw_dir = {self.date_raw_dir}",
+            f"sar_raw_dir = {self.sar_raw_dir}",
             f"date_process_dir = {self.date_process_dir}",
             f"index_runs_dir = {self.index_runs_dir}",
             f"date_out_non_agri_dir = {self.date_out_non_agri_dir}",
@@ -408,6 +597,8 @@ class ProjectConfig:
             f"feature_tensor_npy = {self.feature_tensor_npy}",
             f"feature_quality_npy = {self.feature_quality_npy}",
             f"feature_manifest_json = {self.feature_manifest_json}",
+            f"feature_run_id = {self.feature_run_id or '(未自动选择)'}",
+            f"model_feature_set = {self.get('model', 'feature_set')}",
             f"parcel_shp = {self.parcel_shp}",
             f"max_workers = {self.get('processing', 'max_workers')}",
             f"reflectance_scale = {self.get('indices', 'reflectance_scale')}",
@@ -418,6 +609,8 @@ CONFIG = ProjectConfig()
 
 
 if __name__ == "__main__":
+    # 路径检查也显示训练实际会使用的版本，避免仍看到旧兼容目录而产生误解。
+    CONFIG.resolve_self_training_feature_run()
     print("非农化指数计算项目路径配置：")
     for item in CONFIG.summary_lines():
         print(f"  {item}")

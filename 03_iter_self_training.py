@@ -12,6 +12,7 @@
     2. 阈值样本采用受控伪标签策略，只有“规则标签和模型预测一致且模型也高置信”才加入训练。
     3. 每轮训练前按 month + label 做均衡采样，避免 0/3 类数量压过 1/2 类。
     4. 最终按主动学习价值分数推送人工指定数量的优先核查样本。
+    5. 多源模式输入 47 维遥感特征 + month；光学模式保留 38 维基线用于消融。
 """
 from __future__ import annotations
 
@@ -33,13 +34,20 @@ from sklearn.preprocessing import StandardScaler
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from project_config import CONFIG  # noqa: E402
-from index_calcu_nonAgri.feature_schema import QUALITY_NON_FEATURE_FIELDS  # noqa: E402
+from index_calcu_nonAgri.feature_schema import (  # noqa: E402
+    BASE_FEATURE_ORDER,
+    FEATURE_ORDER,
+    LEGACY_TO_SHORT,
+    QUALITY_FIELDS,
+    QUALITY_NON_FEATURE_FIELDS,
+)
 
 
 ID_COL = "parcel_id"
 MONTH_COL = "month"
 LABEL_COL = "label"
 CONF_COL = "conf"
+MODEL_CONTEXT_FEATURES = [MONTH_COL]
 LABEL_VALUES = [0, 1, 2, 3]
 LABEL_NAMES = {
     0: "veg",
@@ -52,6 +60,12 @@ TRAIN_MONTHS = [int(month) for month in CONFIG.get("processing", "full_months")]
 KEY_COLS = [ID_COL, MONTH_COL]
 GOLD_REQUIRED_COLUMNS = [ID_COL, MONTH_COL, LABEL_COL]
 EPS = 1e-12
+SOURCE_VALID_COL = "src_valid"
+ROW_FILLED_COL = "row_fill"
+FEATURE_SET = CONFIG.get("model", "feature_set")
+BUSINESS_FEATURE_ORDER = (
+    FEATURE_ORDER if FEATURE_SET == "fusion" else BASE_FEATURE_ORDER
+)
 
 NON_FEATURE_COLUMNS = {
     "FID",
@@ -88,12 +102,78 @@ NON_FEATURE_COLUMNS = {
     "sel_order",
     "is_gold",
     "row_key",
+    SOURCE_VALID_COL,
+    ROW_FILLED_COL,
     *QUALITY_NON_FEATURE_FIELDS,
 }
 
 
 def read_csv(path: Path) -> pd.DataFrame:
     return pd.read_csv(path, encoding="utf-8-sig")
+
+
+def _normalize_ids(values: pd.Series) -> pd.Series:
+    """统一数值型和文本型 parcel_id，防止多源表关联后整列变成缺失。"""
+    return values.astype(str).str.replace(r"\.0$", "", regex=True).str.strip()
+
+
+def attach_multisource_features(source: pd.DataFrame) -> pd.DataFrame:
+    """在 fusion 模式下按 parcel_id+month 覆盖为最新版47维多源特征。
+
+    阈值分割表继续提供 label/conf；特征来自指定版本的多源长表。这样人工规则标签
+    不需要重新生成，也不会把旧表中同名的38维特征与新 SAR 特征混成两个版本。
+    """
+    if FEATURE_SET != "fusion":
+        return source
+    feature_path = Path(CONFIG.feature_long_csv)
+    if not feature_path.exists() or feature_path.stat().st_size == 0:
+        raise FileNotFoundError(
+            "多源模式缺少47维长表："
+            f"{feature_path}。请先运行多源指数流程，或临时设置 "
+            "NONAGRI_FEATURE_SET=optical 做38维基线。"
+        )
+
+    feature_df = read_csv(feature_path)
+    validate_columns(feature_df, [*KEY_COLS, *FEATURE_ORDER], "多源特征长表")
+    feature_df = feature_df.copy()
+    feature_df[ID_COL] = _normalize_ids(feature_df[ID_COL])
+    feature_df[MONTH_COL] = pd.to_numeric(feature_df[MONTH_COL], errors="coerce")
+    feature_df = feature_df.dropna(subset=KEY_COLS).copy()
+    feature_df[MONTH_COL] = feature_df[MONTH_COL].astype(int)
+    duplicate_count = int(feature_df.duplicated(KEY_COLS).sum())
+    if duplicate_count:
+        raise ValueError(f"多源特征长表有 {duplicate_count} 条重复 parcel_id+month。")
+
+    out = source.copy()
+    out[ID_COL] = _normalize_ids(out[ID_COL])
+    out[MONTH_COL] = pd.to_numeric(out[MONTH_COL], errors="coerce")
+    overlay_fields = [
+        field for field in [*QUALITY_FIELDS, *FEATURE_ORDER] if field in feature_df.columns
+    ]
+    overlay = feature_df[[*KEY_COLS, *overlay_fields]].rename(
+        columns={field: f"{field}_ms" for field in overlay_fields}
+    )
+    out = out.merge(
+        overlay,
+        on=KEY_COLS,
+        how="left",
+        validate="one_to_one",
+        indicator="_ms_match",
+    )
+    unmatched = int((out["_ms_match"] != "both").sum())
+    if unmatched:
+        raise ValueError(
+            f"多源长表有 {unmatched} 条 parcel_id+month 无法与阈值分割结果对应。"
+            "请确认 NONAGRI_FEATURE_LONG_CSV 指向同一套地块和月份的版本结果。"
+        )
+    out = out.drop(columns="_ms_match")
+    for field in overlay_fields:
+        incoming = f"{field}_ms"
+        # 只要选择 fusion，就以版本长表为唯一特征来源。即使新版值为 NaN，
+        # 也必须保留该缺失，不能用旧阈值表数值静默回填造成跨版本混合。
+        out[field] = out[incoming]
+        out = out.drop(columns=incoming)
+    return out
 
 
 def row_key(df: pd.DataFrame) -> pd.Series:
@@ -107,32 +187,97 @@ def validate_columns(df: pd.DataFrame, required: list[str], name: str) -> None:
 
 
 def clean_source(df: pd.DataFrame) -> pd.DataFrame:
+    """清洗阈值结果，同时保留每个地块 4-10 月的完整记录。
+
+    ``label/conf`` 是筛选训练样本所需的规则元数据，并不是一条月度记录是否
+    应出现在最终预测表中的依据。低覆盖或整月缺失时 ``conf`` 可能为空；旧逻辑
+    会直接删除这些行，造成同一地块缺月。这里仅丢弃无法建立主键的记录，并为
+    每个地块补齐完整月份网格。规则元数据无效的行仍可由模型中位数补值后预测，
+    但会通过 ``src_valid=False`` 强制进入人工核查。
+    """
     validate_columns(df, [ID_COL, MONTH_COL, LABEL_COL, CONF_COL], "阈值分割结果")
     out = df.copy()
+    # 阈值结果可能来自旧版流程，分位数字段仍写作 NDV_q05、UBI_q95 等。
+    # 在读取阶段统一成 <=10 字符的规范名，避免同一特征因表头版本不同而缺失。
+    for legacy_name, short_name in LEGACY_TO_SHORT.items():
+        if legacy_name not in out.columns or legacy_name == short_name:
+            continue
+        if short_name in out.columns:
+            out[short_name] = out[short_name].where(
+                out[short_name].notna(),
+                out[legacy_name],
+            )
+            out = out.drop(columns=legacy_name)
+        else:
+            out = out.rename(columns={legacy_name: short_name})
+
+    parcel_ids = out.loc[out[ID_COL].notna(), ID_COL].drop_duplicates().tolist()
+    if not parcel_ids:
+        raise ValueError("阈值分割结果没有有效 parcel_id。")
+
     out[MONTH_COL] = pd.to_numeric(out[MONTH_COL], errors="coerce")
     out[LABEL_COL] = pd.to_numeric(out[LABEL_COL], errors="coerce")
     out[CONF_COL] = pd.to_numeric(out[CONF_COL], errors="coerce")
-    out = out.dropna(subset=[ID_COL, MONTH_COL, LABEL_COL, CONF_COL]).copy()
+    out = out.dropna(subset=[ID_COL, MONTH_COL]).copy()
     out[MONTH_COL] = out[MONTH_COL].astype(int)
-    out[LABEL_COL] = out[LABEL_COL].astype(int)
-    out = out[out[LABEL_COL].isin(LABEL_VALUES)].copy()
+    out = out[out[MONTH_COL].isin(TRAIN_MONTHS)].copy()
+    # 非法规则标签保留为空值，不能让错误编码进入训练池。
+    out.loc[~out[LABEL_COL].isin(LABEL_VALUES), LABEL_COL] = np.nan
+
+    out["row_key"] = row_key(out)
+    out = (
+        out.sort_values(CONF_COL, ascending=False, na_position="last", kind="stable")
+        .drop_duplicates("row_key", keep="first")
+        .drop(columns="row_key")
+    )
+
+    # 即使上游偶然漏掉整行，也为每个地块建立 4-10 月空记录；qa_flag=16
+    # 表示整月/整行缺失，避免补齐动作被误解为真实观测。
+    full_grid = pd.MultiIndex.from_product(
+        [parcel_ids, TRAIN_MONTHS],
+        names=KEY_COLS,
+    ).to_frame(index=False)
+    out = full_grid.merge(
+        out,
+        on=KEY_COLS,
+        how="left",
+        sort=False,
+        validate="one_to_one",
+        indicator="_src_row",
+    )
+    out[ROW_FILLED_COL] = out["_src_row"].eq("left_only")
+    out = out.drop(columns="_src_row")
+    if "qa_flag" in out.columns:
+        qa_flag = pd.to_numeric(out["qa_flag"], errors="coerce")
+        qa_flag.loc[out[ROW_FILLED_COL]] = 16
+        out["qa_flag"] = qa_flag
+    if "q_score" in out.columns:
+        out.loc[out[ROW_FILLED_COL], "q_score"] = 0.0
+
     out["src_lbl"] = out[LABEL_COL]
     out["src_conf"] = out[CONF_COL]
+    out[SOURCE_VALID_COL] = out[LABEL_COL].isin(LABEL_VALUES) & out[CONF_COL].notna()
     out["row_key"] = row_key(out)
-    out = out.sort_values(CONF_COL, ascending=False).drop_duplicates("row_key", keep="first")
-    return out
+    return out.sort_values(KEY_COLS, kind="stable").reset_index(drop=True)
 
 
 def feature_columns(df: pd.DataFrame) -> list[str]:
-    features: list[str] = []
-    for col in df.columns:
-        if col in NON_FEATURE_COLUMNS:
-            continue
-        if pd.api.types.is_numeric_dtype(df[col]):
-            features.append(col)
-    if not features:
-        raise ValueError("没有找到可用于训练的数值特征列，请检查输入 CSV 表头。")
-    return features
+    """显式使用当前特征集，并把 month 作为额外时间上下文特征。
+
+    月份不是遥感指数，因此不会写入遥感特征张量；但月度分类模型需要知道
+    当前记录处于生长季的哪个阶段。仍然禁止动态选择其他数值列，避免把规则标签、
+    规则置信度或最终汇总标签错误地喂给模型，造成标签信息泄漏。
+    """
+    model_features = [*MODEL_CONTEXT_FEATURES, *BUSINESS_FEATURE_ORDER]
+    missing = [col for col in model_features if col not in df.columns]
+    if missing:
+        raise ValueError(f"阈值分割结果缺少模型输入字段：{missing}")
+    non_numeric = [
+        col for col in model_features if not pd.api.types.is_numeric_dtype(df[col])
+    ]
+    if non_numeric:
+        raise ValueError(f"下列模型输入字段不是数值列：{non_numeric}")
+    return model_features
 
 
 def ensure_gold_template(path: Path) -> None:
@@ -151,6 +296,7 @@ def load_gold_samples(source: pd.DataFrame, features: list[str]) -> pd.DataFrame
 
     validate_columns(gold_raw, GOLD_REQUIRED_COLUMNS, "黄金样本库")
     gold = gold_raw.copy()
+    gold[ID_COL] = _normalize_ids(gold[ID_COL])
     gold[MONTH_COL] = pd.to_numeric(gold[MONTH_COL], errors="coerce")
     gold[LABEL_COL] = pd.to_numeric(gold[LABEL_COL], errors="coerce")
     gold = gold.dropna(subset=GOLD_REQUIRED_COLUMNS).copy()
@@ -225,7 +371,8 @@ def split_gold_samples(gold: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
 def make_rule_pool(source: pd.DataFrame, gold_keys: set[str]) -> pd.DataFrame:
     init_conf = CONFIG.get("self_training", "init_conf")
     rule = source[
-        source[MONTH_COL].isin(TRAIN_MONTHS)
+        source[SOURCE_VALID_COL]
+        & source[MONTH_COL].isin(TRAIN_MONTHS)
         & (source[CONF_COL] >= init_conf)
         & (~source["row_key"].isin(gold_keys))
     ].copy()
@@ -474,6 +621,14 @@ def decide_champion_promotion(
         decision["reason"] = "bootstrap_first_champion"
         return decision
 
+    previous_features = list(previous_bundle.get("features", []))
+    if previous_features != list(candidate_features):
+        # 特征口径发生变化时，旧模型不能再作为正式基线。尤其是旧版曾把规则结果
+        # 字段误当作特征，继续保留会让后续候选与一个存在标签泄漏的模型比较。
+        decision["promoted"] = True
+        decision["reason"] = "previous_champion_incompatible:feature_schema"
+        return decision
+
     if not ready:
         decision["reason"] = "keep_champion_until_validation_ready"
         return decision
@@ -525,16 +680,21 @@ def decide_champion_promotion(
 def add_champion_drift(
     pred_df: pd.DataFrame,
     previous_bundle: dict | None,
+    current_features: list[str],
 ) -> pd.DataFrame:
     """加入新旧模型分歧；分歧大说明模型边界不稳定，适合优先人工核查。"""
     if previous_bundle is None:
         return pred_df
     out = pred_df.copy()
+    previous_features = list(previous_bundle.get("features", []))
+    if previous_features != list(current_features):
+        print("[主动学习] 冠军与候选特征口径不同，本次不计算模型分歧。")
+        return pred_df
     try:
         previous_proba = predict_probability_matrix(
             previous_bundle["model"],
             out,
-            list(previous_bundle["features"]),
+            previous_features,
         )
     except (KeyError, ValueError) as exc:
         print(f"[主动学习] 无法计算冠军分歧，本次跳过该分项：{exc}")
@@ -582,6 +742,23 @@ def source_distribution(df: pd.DataFrame) -> dict[str, int]:
     return {f"M{int(month)}_L{int(label)}": int(count) for (month, label), count in counts.items()}
 
 
+def month_coverage_summary(df: pd.DataFrame) -> dict:
+    """汇总 4-10 月覆盖率，写入指标文件便于以后快速发现缺月回归。"""
+    expected_months = set(TRAIN_MONTHS)
+    parcel_months = df.groupby(ID_COL)[MONTH_COL].agg(lambda values: set(map(int, values)))
+    incomplete = parcel_months.map(lambda months: months != expected_months)
+    return {
+        "rows": int(len(df)),
+        "parcels": int(len(parcel_months)),
+        "expected_rows": int(len(parcel_months) * len(TRAIN_MONTHS)),
+        "complete_parcels": int((~incomplete).sum()),
+        "incomplete_parcels": int(incomplete.sum()),
+        "month_rows": {
+            str(month): int((df[MONTH_COL] == month).sum()) for month in TRAIN_MONTHS
+        },
+    }
+
+
 def save_csv(df: pd.DataFrame, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(path, index=False, encoding="utf-8-sig")
@@ -620,14 +797,19 @@ def mark_final_check(pred_df: pd.DataFrame, train_keys: set[str]) -> pd.DataFram
     out = pred_df.copy()
     model_conf = CONFIG.get("self_training", "model_conf")
     model_margin = CONFIG.get("self_training", "model_margin")
-    conflict = out["src_lbl"].astype(int) != out["pred_lbl"].astype(int)
+    src_valid = out[SOURCE_VALID_COL].fillna(False).astype(bool)
+    # 规则元数据缺失时不能计算“规则与模型冲突”，但该行必须保留并人工核查。
+    conflict = src_valid & out["src_lbl"].ne(out["pred_lbl"])
+    source_missing = ~src_valid
     low_model = (out["mdl_conf"] < model_conf) | (out["p_margin"] < model_margin)
     not_train = ~out["row_key"].isin(train_keys)
-    out["need_chk"] = conflict | low_model | not_train
+    out["need_chk"] = source_missing | conflict | low_model | not_train
     out["chk_rsn"] = ""
     out.loc[conflict, "chk_rsn"] = "conflict"
     out.loc[~conflict & low_model, "chk_rsn"] = "lowmdl"
     out.loc[~conflict & ~low_model & not_train, "chk_rsn"] = "unused"
+    # srcmiss 优先级最高：无论模型概率多高，都不能掩盖该月没有有效规则置信度。
+    out.loc[source_missing, "chk_rsn"] = "srcmiss"
     out.loc[~out["need_chk"], "chk_rsn"] = "ok"
     return out
 
@@ -679,8 +861,9 @@ def score_active_learning_pool(
     pool["al_ent"] = -(probs * np.log(probs)).sum(axis=1) / np.log(len(LABEL_VALUES))
     # 前两类概率差越小，模型越难决策，因此用 1-margin 表示边界不确定性。
     pool["al_munc"] = 1.0 - pool["p_margin"].astype(float).clip(0.0, 1.0)
+    valid_label = pool["src_lbl"].isin(LABEL_VALUES)
     pool["al_dis"] = (
-        pool["src_lbl"].astype(int) != pool["pred_lbl"].astype(int)
+        valid_label & pool["src_lbl"].ne(pool["pred_lbl"])
     ).astype(float)
 
     # 稀缺度按“月份 + 模型预测类别”计算。当前训练池中越少的组合，越值得补标。
@@ -722,6 +905,7 @@ def score_active_learning_pool(
     # 原因字段让人工知道样本为何排在前面；字段名保持不超过 10 个字符。
     reasons = pd.Series("", index=pool.index, dtype="object")
     reason_masks = [
+        (~pool[SOURCE_VALID_COL].fillna(False), "srcmiss"),
         (pool["al_dis"] >= 1.0, "conflict"),
         ((pool["al_ent"] >= 0.60) | (pool["al_munc"] >= 0.80), "uncert"),
         (pool["al_rare"] >= 0.50, "rare"),
@@ -910,9 +1094,28 @@ def main(query_size: int | None = None) -> None:
     print(f"[版本] 本次运行编号：run_{run_id:03d}")
     print(f"[输出] 本次结果目录：{run_dir}")
     print(f"[读取] 阈值分割结果：{CONFIG.threshold_result_csv}")
+    if FEATURE_SET == "fusion":
+        print(
+            f"[读取] 多源特征版本：{CONFIG.feature_run_id or '手动指定路径'}；"
+            f"长表：{CONFIG.feature_long_csv}"
+        )
     source = clean_source(read_csv(CONFIG.threshold_result_csv))
+    source = attach_multisource_features(source)
     features = feature_columns(source)
-    print(f"[特征] 使用 {len(features)} 个数值特征：{', '.join(features)}")
+    source_coverage = month_coverage_summary(source)
+    if source_coverage["incomplete_parcels"]:
+        raise RuntimeError(f"月份补齐失败：{source_coverage}")
+    print(
+        f"[汇总] {source_coverage['parcels']} 个地块 × {len(TRAIN_MONTHS)} 个月 = "
+        f"{source_coverage['rows']} 行；规则元数据有效 "
+        f"{int(source[SOURCE_VALID_COL].sum())} 行，需保留核查 "
+        f"{int((~source[SOURCE_VALID_COL]).sum())} 行。"
+    )
+    print(
+        f"[特征] 使用 {len(features)} 个模型输入字段："
+        f"{len(BUSINESS_FEATURE_ORDER)} 维遥感特征 + month；模式={FEATURE_SET}。"
+    )
+    print(f"[字段] {', '.join(features)}")
     previous_champion_run, previous_champion_bundle = load_champion_bundle()
     if previous_champion_run:
         print(f"[冠军] 当前正式冠军：{previous_champion_run}")
@@ -933,7 +1136,16 @@ def main(query_size: int | None = None) -> None:
     metrics: dict = {
         "config": cfg,
         "source_rows": int(len(source)),
+        "source_rule_valid_rows": int(source[SOURCE_VALID_COL].sum()),
+        "source_rule_missing_rows": int((~source[SOURCE_VALID_COL]).sum()),
+        "source_grid_filled_rows": int(source[ROW_FILLED_COL].sum()),
+        "source_coverage": source_coverage,
         "feature_count": int(len(features)),
+        "feature_set": FEATURE_SET,
+        "feature_run_id": CONFIG.feature_run_id,
+        "feature_long_csv": str(CONFIG.feature_long_csv) if FEATURE_SET == "fusion" else None,
+        "business_feature_count": int(len(BUSINESS_FEATURE_ORDER)),
+        "context_features": list(MODEL_CONTEXT_FEATURES),
         "features": features,
         "gold_rows": int(len(gold)),
         "gold_train_rows": int(len(gold_train)),
@@ -958,7 +1170,8 @@ def main(query_size: int | None = None) -> None:
         print(f"[迭代 {round_no}] 当前候选阈值区间：{current_conf} <= conf < {prev_conf}")
         train_keys = set(train_pool["row_key"].tolist())
         candidate = source[
-            source[MONTH_COL].isin(TRAIN_MONTHS)
+            source[SOURCE_VALID_COL]
+            & source[MONTH_COL].isin(TRAIN_MONTHS)
             & (source[CONF_COL] >= current_conf)
             & (source[CONF_COL] < prev_conf)
             & (~source["row_key"].isin(train_keys))
@@ -1022,7 +1235,7 @@ def main(query_size: int | None = None) -> None:
     final_model = current_model
     final_balanced = current_balanced
     final_pred = last_round_pred.copy()
-    final_pred = add_champion_drift(final_pred, previous_champion_bundle)
+    final_pred = add_champion_drift(final_pred, previous_champion_bundle, features)
     iter_compare = build_iteration_comparison(source, iteration_summaries)
     al_pool = score_active_learning_pool(final_pred, train_pool, gold_keys)
     al_pool, al_query = select_active_learning_query(al_pool, requested_size, features)
@@ -1058,6 +1271,7 @@ def main(query_size: int | None = None) -> None:
     metrics["final_balanced_rows"] = int(len(final_balanced))
     metrics["final_balanced_distribution"] = source_distribution(final_balanced)
     metrics["need_check_rows"] = int(final_pred["need_chk"].sum())
+    metrics["final_coverage"] = month_coverage_summary(final_pred)
     metrics["active_learning"] = {
         "requested_rows": requested_size,
         "available_rows": int(len(al_pool)),

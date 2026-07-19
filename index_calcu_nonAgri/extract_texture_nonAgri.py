@@ -274,7 +274,7 @@ def extract_monthly_textures(
         )
 
         if _texture_output_is_current(out_csv, source_metadata):
-            print(f"\n>>> [跳过] 月份 {month_str} 的 v2 纹理和版本元数据均完整。")
+            print(f"\n>>> [跳过] 月份 {month_str} 的 v4 纹理和版本元数据均完整。")
             continue
 
         print(f"\n>>> 正在挖掘纹理特征: 月份 {month_str}...")
