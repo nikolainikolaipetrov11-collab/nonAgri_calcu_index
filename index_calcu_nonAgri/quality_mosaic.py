@@ -1,4 +1,4 @@
-"""GF-1 月度质量镶嵌。
+"""GF-1 / Planet 四波段光学影像的月度质量镶嵌。
 
 本模块直接读取同月的四波段预处理影像，先为每个地块选择主景，再在主景
 无有效像元的位置使用其他高质量影像补齐。指数只在最终选定的反射率上计算，
@@ -40,6 +40,11 @@ FINAL_BAND_DESCRIPTIONS = [
 class QualityMosaicConfig:
     """质量镶嵌参数；由 project_config.py 统一传入。"""
 
+    sensor_name: str
+    blue_band: int
+    green_band: int
+    red_band: int
+    nir_band: int
     reflectance_scale: float
     input_nodata: float | None
     reflectance_min: float
@@ -65,6 +70,19 @@ class SceneQuality:
     radiometric_score: float
     sharpness: float
     scene_score: float
+
+
+def source_band_indexes(config: QualityMosaicConfig) -> list[int]:
+    """按指数公式需要的 B/G/R/NIR 顺序返回源影像波段号。"""
+    indexes = [
+        int(config.blue_band),
+        int(config.green_band),
+        int(config.red_band),
+        int(config.nir_band),
+    ]
+    if any(index <= 0 for index in indexes) or len(set(indexes)) != 4:
+        raise ValueError(f"B/G/R/NIR 必须对应四个不同的正整数波段号：{indexes}")
+    return indexes
 
 
 def _safe_ratio(numerator: np.ndarray, denominator: np.ndarray) -> np.ndarray:
@@ -156,12 +174,15 @@ def _validate_source_scale(src, config: QualityMosaicConfig) -> None:
     """抽样检查 1 与 10000 量纲配置，避免整月被错误缩放后仍继续运行。"""
     if config.reflectance_scale <= 0:
         raise ValueError("NONAGRI_REFLECTANCE_SCALE 必须大于 0。")
-    if src.count < 4:
-        raise ValueError(f"GF-1 输入至少需要 4 个波段：{src.name}")
+    indexes = source_band_indexes(config)
+    if src.count < max(indexes):
+        raise ValueError(
+            f"光学影像只有 {src.count} 个波段，但配置需要读取波段 {max(indexes)}：{src.name}"
+        )
     sample_height = min(src.height, 256)
     sample_width = min(src.width, 256)
     sample = src.read(
-        [1, 2, 3, 4],
+        indexes,
         out_shape=(4, sample_height, sample_width),
         masked=True,
     ).astype(np.float32).filled(np.nan)
@@ -188,13 +209,17 @@ def _validate_source_scale(src, config: QualityMosaicConfig) -> None:
         )
 
 
-def _grid_spec(sources: list[rasterio.io.DatasetReader]):
+def _grid_spec(sources: list[rasterio.io.DatasetReader], config: QualityMosaicConfig):
     """以排序后的第一景为参考，建立覆盖全部影像的统一像元网格。"""
     reference = sources[0]
     if reference.crs is None:
         raise ValueError("输入影像缺少 CRS，无法进行质量镶嵌。")
-    if reference.count < 4:
-        raise ValueError(f"GF-1 输入至少需要 4 个波段：{reference.name}")
+    required_band = max(source_band_indexes(config))
+    if reference.count < required_band:
+        raise ValueError(
+            f"光学影像只有 {reference.count} 个波段，但配置需要读取波段 {required_band}："
+            f"{reference.name}"
+        )
     if abs(reference.transform.b) > 1e-9 or abs(reference.transform.d) > 1e-9:
         raise ValueError("质量镶嵌仅支持北向上、无旋转的预处理影像。")
 
@@ -202,8 +227,11 @@ def _grid_spec(sources: list[rasterio.io.DatasetReader]):
     pixel_extents = []
     max_grid_phase = 0.0
     for src in sources:
-        if src.count < 4:
-            raise ValueError(f"GF-1 输入至少需要 4 个波段：{src.name}")
+        if src.count < required_band:
+            raise ValueError(
+                f"光学影像只有 {src.count} 个波段，但配置需要读取波段 {required_band}："
+                f"{src.name}"
+            )
         if src.crs != reference.crs or not np.allclose(src.res, reference.res, rtol=0, atol=1e-7):
             raise ValueError(f"同月影像 CRS 或分辨率不一致，请先完成配准：{src.name}")
         if abs(src.transform.b) > 1e-9 or abs(src.transform.d) > 1e-9:
@@ -327,7 +355,7 @@ def _assess_scenes(
             nodata=np.nan,
             dtype="float32",
         ) as vrt:
-            raw = vrt.read([1, 2, 3, 4], masked=True).astype(np.float32).filled(np.nan)
+            raw = vrt.read(source_band_indexes(config), masked=True).astype(np.float32).filled(np.nan)
         reflectance, coverage, clear_valid, cloud = _source_masks(raw, config)
         covered_count = int(coverage.sum())
         valid_ratio = float(clear_valid.sum() / covered_count) if covered_count else 0.0
@@ -503,7 +531,7 @@ def build_parcel_quality_mosaic(
     try:
         for src in sources:
             _validate_source_scale(src, config)
-        crs, transform, width, height, max_grid_phase = _grid_spec(sources)
+        crs, transform, width, height, max_grid_phase = _grid_spec(sources, config)
         scenes = _assess_scenes(sources, paths, crs, transform, width, height, config)
         gdf = gpd.read_file(shp_path)
         if "parcel_id" not in gdf.columns:
@@ -580,6 +608,11 @@ def build_parcel_quality_mosaic(
                 primary_counts=json.dumps(primary_counts, ensure_ascii=False, separators=(",", ":")),
                 max_grid_phase=f"{max_grid_phase:.6f}",
                 reflectance_scale=str(config.reflectance_scale),
+                optical_sensor=config.sensor_name,
+                band_map=(
+                    f"blue={config.blue_band},green={config.green_band},"
+                    f"red={config.red_band},nir={config.nir_band}"
+                ),
                 quality_config=json.dumps(vars(config), ensure_ascii=False, sort_keys=True, separators=(",", ":")),
                 px_qual_note="0..1=selected source radiometric score;-1=cloud residual;-2=invalid residual",
             )
@@ -611,7 +644,7 @@ def build_parcel_quality_mosaic(
                             continue
                         vrt = vrt_lookup[scene.scene_id]
                         raw = vrt.read(
-                            [1, 2, 3, 4],
+                            source_band_indexes(config),
                             window=window,
                             masked=True,
                         ).astype(np.float32).filled(np.nan)

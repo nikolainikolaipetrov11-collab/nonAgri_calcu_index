@@ -15,6 +15,8 @@ from typing import Any
 
 import geopandas as gpd
 
+from optical_source import month_folder, optical_month_files
+
 
 VERSION_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 SHAPEFILE_PARTS = (".shp", ".dbf", ".shx", ".prj", ".cpg")
@@ -110,25 +112,13 @@ def validate_shapefile(shp_path: Path) -> dict[str, Any]:
     }
 
 
-def _month_folder(raw_dir: Path, month: int) -> Path | None:
-    """兼容现有原始数据中的 4 和 out_4 两种月份目录名。"""
-    for name in (str(month), f"out_{month}"):
-        candidate = raw_dir / name
-        if candidate.is_dir():
-            return candidate
-    return None
-
-
 def raw_month_signature(raw_dir: Path, month: int) -> str | None:
-    """按文件名、大小和修改时间记录原始数据版本，避免对大影像做全量哈希。"""
-    folder = _month_folder(raw_dir, month)
-    if folder is None:
-        return None
-    dat_files = sorted(folder.glob("*.dat"), key=lambda path: path.name.lower())
-    if not dat_files:
+    """记录月度 DAT/TIFF 身份，避免对大影像做全量哈希。"""
+    source_files = optical_month_files(raw_dir, month)
+    if not source_files:
         return None
     digest = hashlib.sha256()
-    for path in dat_files:
+    for path in source_files:
         stat = path.stat()
         digest.update(path.name.encode("utf-8"))
         digest.update(str(stat.st_size).encode("ascii"))
@@ -138,7 +128,7 @@ def raw_month_signature(raw_dir: Path, month: int) -> str | None:
 
 def sar_month_files(sar_raw_dir: Path, month: int) -> list[Path]:
     """返回一个月份目录中的 SAR TIFF；不把 .ovr/.pyr 等金字塔当作原始影像。"""
-    folder = _month_folder(sar_raw_dir, month)
+    folder = month_folder(sar_raw_dir, month)
     if folder is None:
         return []
     files = [
@@ -258,6 +248,7 @@ class IndexRunContext:
 def create_index_run(
     config: Any,
     shp_value: str | Path,
+    raw_dir: Path,
     run_id: str,
     months: list[int],
     calc_version: str,
@@ -278,8 +269,9 @@ def create_index_run(
     output_dir = (config.index_runs_dir / run_id).resolve()
     output_dir.relative_to(config.index_runs_dir.resolve())
     manifest_path = output_dir / "run_manifest.json"
+    raw_dir = Path(raw_dir).resolve()
     raw_signatures = {
-        str(month): raw_month_signature(config.date_raw_dir, month)
+        str(month): raw_month_signature(raw_dir, month)
         for month in normalized_months
     }
     sar_signatures = {
@@ -317,6 +309,7 @@ def create_index_run(
                 # 只做过 --check-only 或输入检查失败时尚无计算成果，允许原始数据补齐后
                 # 刷新清单；一旦生成月度结果就必须换版本，不能改变其数据来源。
                 existing["raw_signatures"] = raw_signatures
+                existing["raw_dir"] = str(raw_dir)
                 existing.pop("error", None)
                 existing["updated_at"] = _now_text()
                 _write_json(manifest_path, existing)
@@ -359,7 +352,7 @@ def create_index_run(
             "bounds": parcel_info["bounds"],
             "empty_geometry_count": parcel_info["empty_geometry_count"],
             "invalid_geometry_count": parcel_info["invalid_geometry_count"],
-            "raw_dir": str(config.date_raw_dir),
+            "raw_dir": str(raw_dir),
             "raw_signatures": raw_signatures,
             "sar_raw_dir": str(config.sar_raw_dir),
             "sar_signatures": sar_signatures,
@@ -377,7 +370,7 @@ def create_index_run(
         index_runs_dir=config.index_runs_dir,
         process_dir=config.date_process_dir,
         mosaic_dir=output_dir / "mosaics",
-        raw_dir=config.date_raw_dir,
+        raw_dir=raw_dir,
         sar_raw_dir=config.sar_raw_dir,
         shp_path=shp_path,
         run_id=run_id,

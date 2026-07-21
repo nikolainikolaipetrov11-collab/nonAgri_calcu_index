@@ -1,4 +1,4 @@
-非农化 GF-1 + HH 多源时序特征 v4 使用说明
+非农化 GF-1 / Planet + HH 多源时序特征 v4 使用说明
 =========================================
 
 推荐运行方式：
@@ -6,6 +6,13 @@
 1. conda activate nonAgri
 2. python project_config.py
 3. python index_calcu_nonAgri\run_index_pipeline.py --shp shp\index\dk.shp --version index_dk_v1
+
+切换 Planet TIFF 前先检查数据源和波段顺序：
+
+python index_calcu_nonAgri\run_index_pipeline.py --shp shp\index\dk.shp --raw-dir "E:\planet_25_4_10" --sensor planet --band-map auto --stage optical --version planet_2025_probe --check-only
+
+Planet 目录内应有 4、5、...、10 七个月份子目录。自动检查无法从 TIFF 元数据
+确认 B/G/R/NIR 时会停止；必须依据产品说明显式填写 --band-map，不能猜测。
 
 统一入口会依次完成光学指数、NIR纹理、HH灰度/结构特征、长表、宽表、
 47维张量和质量矩阵。真实大影像建议只在工作站运行。详细用法见项目根目录：
@@ -42,10 +49,11 @@ out_nonAgri\index_runs\<版本名>
 
 - HH_mn、HH_md、HH_cv、HH_95：HH灰度强度及离散程度。
 - HH_con、HH_ent、HH_hom、HH_cor：固定灰度映射下的SAR-GLCM纹理。
-- HH_wet：同一地块全部有效HH月份按P10—P90归一化的相对水分代理，不使用光学或纹理条件过滤。
+- HH_wet：同一地块全部有效HH月份按P10—P90归一化的季节内相对HH响应，不使用光学或纹理条件过滤；不能比较不同地块的绝对水分。
 
 当前SAR影像没有可靠的dB、Sigma0或Gamma0物理单位，因此上述字段都属于
-8位灰度代理。HH_wet没有体积含水率单位，不能解释为“土壤含水率百分比”。
+8位灰度代理。HH_wet没有体积含水率单位，不能解释为“土壤含水率百分比”；
+它还会受到植被、粗糙度、耕作、建筑结构、成像几何和处理差异影响。
 
 质量字段说明（不计入47维模型特征）：
 
@@ -64,10 +72,14 @@ out_nonAgri\index_runs\<版本名>
 - sar_sat、sar_zero：255饱和比例和0值比例。
 - sar_flag：1=低覆盖，2=像元/纹理不足，4=饱和严重，8=处理异常，16=缺月，32=零值异常。
 - sar_q：SAR技术诊断分，不参与业务降权；wet_valid：HH_wet是否能完成时序归一化。
-- q_score：多源数据完整性分；SAR部分只判断HH值是否实际存在。
+- q_score：多源数据完整性分；SAR部分只判断HH值是否实际存在。质量字段不进入
+  当前47维随机森林输入，也没有作为当前模型样本权重。
 
 关键环境变量：
 
+- NONAGRI_RAW_DIR：默认光学月份根目录；统一入口更推荐临时使用 --raw-dir。
+- NONAGRI_OPTICAL_SENSOR：光学源名称，仅用于日志和来源追溯。
+- NONAGRI_BLUE_BAND / GREEN_BAND / RED_BAND / NIR_BAND：旧分步脚本的波段映射；统一入口更推荐 --band-map。
 - NONAGRI_REFLECTANCE_SCALE：反射率缩放，GF-1 uint16 默认 10000；若输入已是 0-1 反射率，设置为 1。
 - NONAGRI_INPUT_NODATA：输入 NoData，默认 0；设置 none 可只使用影像元数据。
 - NONAGRI_FEATURE_DIR：兼容旧分步脚本时临时指定特征目录；统一版本入口优先使用版本目录。

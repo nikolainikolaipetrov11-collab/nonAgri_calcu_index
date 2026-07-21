@@ -3,7 +3,6 @@
     fenqutongji.py
 """
 import os
-import glob
 import json
 import re
 import rasterio
@@ -35,7 +34,9 @@ from quality_mosaic import (
     FINAL_BAND_DESCRIPTIONS,
     QualityMosaicConfig,
     build_parcel_quality_mosaic,
+    source_band_indexes,
 )
+from optical_source import optical_month_files
 
 # ==========================================
 # 0. 基础路径与性能配置
@@ -90,6 +91,11 @@ LEGACY_BAND_DESCRIPTIONS = [
 ]
 
 QUALITY_MOSAIC_CONFIG = QualityMosaicConfig(
+    sensor_name=str(CONFIG.get("indices", "sensor_name")),
+    blue_band=int(CONFIG.get("indices", "blue_band")),
+    green_band=int(CONFIG.get("indices", "green_band")),
+    red_band=int(CONFIG.get("indices", "red_band")),
+    nir_band=int(CONFIG.get("indices", "nir_band")),
     reflectance_scale=REFLECTANCE_SCALE,
     input_nodata=INPUT_NODATA,
     reflectance_min=REFLECTANCE_MIN,
@@ -106,10 +112,11 @@ QUALITY_MOSAIC_CONFIG = QualityMosaicConfig(
 )
 
 
-def get_optical_processing_config():
+def get_optical_processing_config(mosaic_config=None):
     """返回会改变质量镶嵌或地块统计结果的全部参数，供版本清单核对。"""
+    mosaic_config = mosaic_config or QUALITY_MOSAIC_CONFIG
     return {
-        "quality_mosaic": vars(QUALITY_MOSAIC_CONFIG),
+        "quality_mosaic": vars(mosaic_config),
         "min_stats_pixels": MIN_STATS_PIXELS,
         "min_coverage": MIN_COVERAGE,
         "min_index_valid": MIN_INDEX_VALID,
@@ -142,13 +149,16 @@ def _validate_source_scale(src):
     """用低分辨率抽样检查反射率缩放，尽早发现 1 与 10000 的量纲配置错误。"""
     if REFLECTANCE_SCALE <= 0:
         raise ValueError("NONAGRI_REFLECTANCE_SCALE 必须大于 0。")
-    if src.count < 4:
-        raise ValueError(f"GF-1 输入至少需要 4 个波段，当前只有 {src.count} 个。")
+    indexes = source_band_indexes(QUALITY_MOSAIC_CONFIG)
+    if src.count < max(indexes):
+        raise ValueError(
+            f"光学影像只有 {src.count} 个波段，但配置需要读取波段 {max(indexes)}。"
+        )
 
     sample_height = min(src.height, 256)
     sample_width = min(src.width, 256)
     sample = src.read(
-        [1, 2, 3, 4],
+        indexes,
         out_shape=(4, sample_height, sample_width),
         masked=True,
     ).astype(np.float32)
@@ -202,7 +212,7 @@ def calculate_gf1_indices(input_dat, output_tif):
 
                         raw_bands = [
                             src.read(band_index, window=window, masked=True).astype(np.float32).filled(np.nan)
-                            for band_index in [1, 2, 3, 4]
+                            for band_index in source_band_indexes(QUALITY_MOSAIC_CONFIG)
                         ]
                         blue_raw, green_raw, red_raw, nir_raw = raw_bands
 
@@ -548,7 +558,14 @@ def _extract_chunk(args):
     return pd.DataFrame(results)
 
 
-def extract_optical_features(shp_path, tif_path, output_csv, source_metadata=None):
+def extract_optical_features(
+    shp_path,
+    tif_path,
+    output_csv,
+    source_metadata=None,
+    mosaic_config=None,
+):
+    mosaic_config = mosaic_config or QUALITY_MOSAIC_CONFIG
     logging.info(f"      [*] 正在加载矢量并投递至 {MAX_WORKERS} 核计算引擎...")
     gdf = gpd.read_file(shp_path)
     if "parcel_id" not in gdf.columns:
@@ -580,7 +597,7 @@ def extract_optical_features(shp_path, tif_path, output_csv, source_metadata=Non
     final_df.to_csv(output_csv, index=False, encoding='utf-8-sig')
     metadata = {
         "calc_version": CALC_VERSION,
-        "reflectance_scale": REFLECTANCE_SCALE,
+        "reflectance_scale": mosaic_config.reflectance_scale,
         "mosaic_mode": "parcel_primary_quality_fill",
         "grid_align": "reference_nearest",
         "min_stats_pixels": MIN_STATS_PIXELS,
@@ -589,7 +606,7 @@ def extract_optical_features(shp_path, tif_path, output_csv, source_metadata=Non
         "low_radiometric_score": LOW_RADIOMETRIC_SCORE,
         "max_mix_ratio": MAX_MIX_RATIO,
         "max_cloud_ratio": MAX_CLOUD_RATIO,
-        "quality_config": vars(QUALITY_MOSAIC_CONFIG),
+        "quality_config": vars(mosaic_config),
         "row_count": int(len(final_df)),
         "quality_fields": OPTICAL_QUALITY_FIELDS,
         "feature_count": len(OPTICAL_FEATURES),
@@ -606,7 +623,8 @@ def extract_optical_features(shp_path, tif_path, output_csv, source_metadata=Non
 # ==========================================
 # 3. 主引擎
 # ==========================================
-def _feature_output_is_current(csv_path, source_metadata=None):
+def _feature_output_is_current(csv_path, source_metadata=None, mosaic_config=None):
+    mosaic_config = mosaic_config or QUALITY_MOSAIC_CONFIG
     path = Path(csv_path)
     metadata_path = path.with_suffix(".meta.json")
     if not path.exists() or path.stat().st_size == 0 or not metadata_path.exists():
@@ -620,7 +638,7 @@ def _feature_output_is_current(csv_path, source_metadata=None):
     parameters_current = (
         columns == expected
         and metadata.get("calc_version") == CALC_VERSION
-        and metadata.get("reflectance_scale") == REFLECTANCE_SCALE
+        and metadata.get("reflectance_scale") == mosaic_config.reflectance_scale
         and metadata.get("mosaic_mode") == "parcel_primary_quality_fill"
         and metadata.get("grid_align") == "reference_nearest"
         and metadata.get("min_stats_pixels") == MIN_STATS_PIXELS
@@ -629,7 +647,7 @@ def _feature_output_is_current(csv_path, source_metadata=None):
         and metadata.get("low_radiometric_score") == LOW_RADIOMETRIC_SCORE
         and metadata.get("max_mix_ratio") == MAX_MIX_RATIO
         and metadata.get("max_cloud_ratio") == MAX_CLOUD_RATIO
-        and metadata.get("quality_config") == vars(QUALITY_MOSAIC_CONFIG)
+        and metadata.get("quality_config") == vars(mosaic_config)
     )
     if not parameters_current:
         return False
@@ -638,8 +656,9 @@ def _feature_output_is_current(csv_path, source_metadata=None):
     return True
 
 
-def _mosaic_is_current(tif_path):
+def _mosaic_is_current(tif_path, mosaic_config=None):
     """只复用当前 10 波段、当前算法版本的地块质量镶嵌。"""
+    mosaic_config = mosaic_config or QUALITY_MOSAIC_CONFIG
     path = Path(tif_path)
     if not path.exists() or path.stat().st_size == 0:
         return False
@@ -662,7 +681,7 @@ def _mosaic_is_current(tif_path):
                 stored_config = json.loads(tags.get("quality_config", "{}"))
             except json.JSONDecodeError:
                 stored_config = {}
-            if stored_config != vars(QUALITY_MOSAIC_CONFIG):
+            if stored_config != vars(mosaic_config):
                 logging.warning(f"  [不能复用] 质量筛选参数已经变化：{path}")
                 return False
             return True
@@ -711,6 +730,7 @@ def main_pipeline(
     months=None,
     source_metadata_factory=None,
     force_mosaic_months=None,
+    mosaic_config=None,
 ):
     """计算当前 shp 版本的月度质量镶嵌，并输出逐月光学特征。
 
@@ -723,19 +743,26 @@ def main_pipeline(
     raw_dir = str(raw_dir or RAW_DIR)
     run_months = [int(month) for month in (months or FULL_MONTHS)]
     force_mosaic_months = {int(month) for month in (force_mosaic_months or set())}
+    mosaic_config = mosaic_config or QUALITY_MOSAIC_CONFIG
 
     logging.info("=" * 65)
-    logging.info(f"启动流 B: 高分一号特征提取 (极值重构版) | 进程数: {MAX_WORKERS}")
+    logging.info(f"启动流 B: 四波段光学特征提取 | 进程数: {MAX_WORKERS}")
     logging.info("=" * 65)
-    logging.info(f"GF-1 原始影像读取目录: {raw_dir}")
+    logging.info(f"光学数据源: {mosaic_config.sensor_name}")
+    logging.info(f"光学原始影像读取目录: {raw_dir}")
+    logging.info(
+        "B/G/R/NIR 波段映射: "
+        f"{mosaic_config.blue_band}/{mosaic_config.green_band}/"
+        f"{mosaic_config.red_band}/{mosaic_config.nir_band}"
+    )
     logging.info(f"地块矢量 shp: {shp_path}")
     logging.info(f"当前版本质量镶嵌目录: {process_dir}")
     logging.info(f"当前版本特征输出目录: {out_dir}")
-    logging.info(f"反射率缩放系数: {REFLECTANCE_SCALE}")
+    logging.info(f"反射率缩放系数: {mosaic_config.reflectance_scale}")
 
     errors = []
     if not Path(raw_dir).is_dir():
-        errors.append(f"GF-1 原始影像目录不存在：{raw_dir}")
+        errors.append(f"光学原始影像目录不存在：{raw_dir}")
     if not Path(shp_path).is_file():
         errors.append(f"地块矢量 shp 不存在：{shp_path}")
     if errors:
@@ -762,11 +789,15 @@ def main_pipeline(
             else None
         )
 
-        if month not in force_mosaic_months and _feature_output_is_current(out_csv_path, source_metadata):
+        if month not in force_mosaic_months and _feature_output_is_current(
+            out_csv_path, source_metadata, mosaic_config
+        ):
             logging.info(f"  [跳过] {month} 月 v4 光学特征和版本元数据均完整。")
             continue
 
-        if month not in force_mosaic_months and _mosaic_is_current(mosaic_tif_path):
+        if month not in force_mosaic_months and _mosaic_is_current(
+            mosaic_tif_path, mosaic_config
+        ):
             logging.info(
                 f"  [直接复用] 已发现 {month} 月当前版本 10 波段质量镶嵌，"
                 "直接提取地块特征。"
@@ -774,19 +805,21 @@ def main_pipeline(
         else:
             if month in force_mosaic_months:
                 logging.info(f"  [明确重建] 已通过 --rebuild-mosaic 指定 {month} 月，将重建质量镶嵌。")
-            dat_files = sorted(glob.glob(os.path.join(folder_path, '*.dat')))
-            if not dat_files:
-                logging.error(f"  [失败] {month} 月目录没有 .dat 文件：{folder_path}")
+            source_files = optical_month_files(Path(raw_dir), month)
+            if not source_files:
+                logging.error(
+                    f"  [失败] {month} 月目录没有 .dat/.tif/.tiff 文件：{folder_path}"
+                )
                 continue
 
             logging.info(
-                f"  [1/2] 自动评估 {len(dat_files)} 景影像，为每个地块选择主景并补齐缺口..."
+                f"  [1/2] 自动评估 {len(source_files)} 景影像，为每个地块选择主景并补齐缺口..."
             )
             summary = build_parcel_quality_mosaic(
-                dat_files,
+                source_files,
                 shp_path,
                 mosaic_tif_path,
-                QUALITY_MOSAIC_CONFIG,
+                mosaic_config,
                 CALC_VERSION,
             )
             logging.info(
@@ -801,7 +834,13 @@ def main_pipeline(
             if source_metadata_factory is not None
             else None
         )
-        extract_optical_features(shp_path, mosaic_tif_path, out_csv_path, source_metadata)
+        extract_optical_features(
+            shp_path,
+            mosaic_tif_path,
+            out_csv_path,
+            source_metadata,
+            mosaic_config,
+        )
         logging.info(f"  [√] {month} 月 v4 光学特征已生成。")
 
 

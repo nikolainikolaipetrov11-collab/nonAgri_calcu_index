@@ -1,4 +1,4 @@
-r"""按 shp 版本运行 GF-1 + HH SAR 多源时序特征完整流程。
+r"""按 shp 版本运行 GF-1/Planet + HH SAR 多源时序特征完整流程。
 
 示例：
     python index_calcu_nonAgri\run_index_pipeline.py ^
@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 
@@ -22,10 +23,21 @@ from build_long_csv import build_long_csv
 from extract_sar_nonAgri import extract_monthly_sar, get_sar_processing_config
 from extract_texture_nonAgri import extract_monthly_textures
 from feature_schema import CALC_VERSION
-from fenqutongji_nonAgri import get_optical_processing_config, main_pipeline
+from fenqutongji_nonAgri import (
+    QUALITY_MOSAIC_CONFIG,
+    get_optical_processing_config,
+    main_pipeline,
+)
 from index_run_context import (
     create_index_run,
     update_raster_cache_manifest,
+)
+from optical_source import (
+    band_map_text,
+    inspect_optical_source,
+    inspection_lines,
+    parse_band_map,
+    resolve_source_dir,
 )
 
 
@@ -39,6 +51,16 @@ def _parse_months(value: str) -> list[int]:
     return months
 
 
+def _parse_optional_float(value: str) -> float | None:
+    """命令行中允许用 none 表示不额外指定输入 NoData。"""
+    if value.strip().lower() in {"none", "null", "nan"}:
+        return None
+    try:
+        return float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("必须填写数字，或填写 none。") from exc
+
+
 def _build_parser() -> argparse.ArgumentParser:
     full_months = ",".join(str(month) for month in CONFIG.get("processing", "full_months"))
     parser = argparse.ArgumentParser(
@@ -48,6 +70,43 @@ def _build_parser() -> argparse.ArgumentParser:
         "--shp",
         default=str(CONFIG.parcel_shp),
         help="项目内 shp 路径；默认使用 shp/index/dk.shp。",
+    )
+    parser.add_argument(
+        "--raw-dir",
+        default=str(CONFIG.date_raw_dir),
+        help=(
+            "光学源影像月份根目录；相对路径按项目根目录解析。"
+            "目录内使用 4、5、…、10 子目录，可放 .dat、.tif 或 .tiff。"
+        ),
+    )
+    parser.add_argument(
+        "--sensor",
+        default=str(CONFIG.get("indices", "sensor_name")),
+        help=(
+            "光学传感器/数据源名称，仅用于日志和来源追溯，例如 gf1、planet；"
+            "不会仅凭名称自动改变指数公式或波段映射。"
+        ),
+    )
+    parser.add_argument(
+        "--band-map",
+        default=None,
+        help=(
+            "源影像 B/G/R/NIR 波段号，例如 blue=1,green=2,red=3,nir=4。"
+            "也可写 auto 从 TIFF 元数据识别。gf1 未填写时沿用项目默认 1,2,3,4；"
+            "其他传感器未填写时默认 auto，识别不清会停止。"
+        ),
+    )
+    parser.add_argument(
+        "--reflectance-scale",
+        type=float,
+        default=float(CONFIG.get("indices", "reflectance_scale")),
+        help="反射率缩放系数，默认读取项目配置（当前为 10000）。",
+    )
+    parser.add_argument(
+        "--input-nodata",
+        type=_parse_optional_float,
+        default=CONFIG.get("indices", "input_nodata"),
+        help="额外 NoData 值；默认 0，写 none 时只使用影像自身掩膜。",
     )
     parser.add_argument(
         "--version",
@@ -80,7 +139,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--check-only",
         action="store_true",
-        help="只校验 shp、parcel_id、版本名和来源清单，不计算指数。",
+        help="只检查光学头信息/小样本、shp、parcel_id、版本名和来源清单，不计算指数。",
     )
     return parser
 
@@ -101,11 +160,12 @@ def _setup_run_log(output_dir: Path) -> None:
     root_logger.addHandler(handler)
 
 
-def _run_optical(context, forced_months: set[int]) -> None:
+def _run_optical(context, forced_months: set[int], mosaic_config) -> None:
     missing_raw = [month for month in context.months if context.raw_signatures.get(str(month)) is None]
     if missing_raw:
         raise FileNotFoundError(
-            f"原始影像目录 {context.raw_dir} 中缺少这些月份的 .dat 文件：{missing_raw}"
+            f"原始影像目录 {context.raw_dir} 中缺少这些月份的 .dat/.tif/.tiff 文件："
+            f"{missing_raw}"
         )
     context.mark_stage("optical", "running")
     main_pipeline(
@@ -117,6 +177,7 @@ def _run_optical(context, forced_months: set[int]) -> None:
         source_metadata_factory=context.source_metadata,
         # 质量镶嵌依赖当前 shp；仅显式 --rebuild-mosaic 才重建同版本已有 TIF。
         force_mosaic_months=forced_months,
+        mosaic_config=mosaic_config,
     )
     expected = [context.output_dir / f"Optical_Features_out_{month}.csv" for month in context.months]
     _require_files(expected, "月度光学特征")
@@ -209,14 +270,59 @@ def _run_assemble(context) -> None:
 
 
 def run(args: argparse.Namespace) -> int:
+    raw_dir = resolve_source_dir(CONFIG.project_root, args.raw_dir)
+    sensor_name = str(args.sensor).strip() or "custom"
+
+    # 保持现有 GF-1 命令向后兼容；Planet/其他新源默认先读元数据自动识别。
+    # 如果自动识别失败，用户必须依据产品说明显式给出映射，不能靠猜测继续。
+    if args.band_map is None and sensor_name.lower() == "gf1":
+        requested_band_map = {
+            "blue": int(CONFIG.get("indices", "blue_band")),
+            "green": int(CONFIG.get("indices", "green_band")),
+            "red": int(CONFIG.get("indices", "red_band")),
+            "nir": int(CONFIG.get("indices", "nir_band")),
+        }
+    else:
+        requested_band_map = parse_band_map(args.band_map)
+
+    if args.reflectance_scale <= 0:
+        raise ValueError("--reflectance-scale 必须大于 0。")
+    inspection = inspect_optical_source(
+        raw_dir=raw_dir,
+        months=args.months,
+        requested_band_map=requested_band_map,
+        reflectance_scale=args.reflectance_scale,
+    )
+    print("=" * 72)
+    print("光学源轻量检查（只读取头信息和小型降采样样本）")
+    for line in inspection_lines(inspection):
+        print(line)
+    print("=" * 72)
+    if inspection.errors:
+        raise ValueError("光学源检查未通过，请先处理上面列出的错误。")
+    if inspection.band_map is None:
+        raise ValueError("没有得到可用的 B/G/R/NIR 波段映射。")
+
+    mapping = inspection.band_map
+    mosaic_config = replace(
+        QUALITY_MOSAIC_CONFIG,
+        sensor_name=sensor_name,
+        blue_band=mapping["blue"],
+        green_band=mapping["green"],
+        red_band=mapping["red"],
+        nir_band=mapping["nir"],
+        reflectance_scale=float(args.reflectance_scale),
+        input_nodata=args.input_nodata,
+    )
     context = create_index_run(
         config=CONFIG,
         shp_value=args.shp,
+        raw_dir=raw_dir,
         run_id=args.version,
         months=args.months,
         calc_version=CALC_VERSION,
         processing_config={
-            "optical": get_optical_processing_config(),
+            "optical": get_optical_processing_config(mosaic_config),
             "sar": get_sar_processing_config(),
         },
     )
@@ -237,6 +343,10 @@ def run(args: argparse.Namespace) -> int:
             "将保留 parcel_id，特征写为 NaN 并标记 qa_flag=8。"
         )
     print(f"当前版本质量镶嵌目录: {context.mosaic_dir}")
+    print(f"光学数据源: {mosaic_config.sensor_name}")
+    print(f"光学原始目录: {context.raw_dir}")
+    print(f"B/G/R/NIR 波段映射: {band_map_text(mapping)}")
+    print(f"反射率缩放系数: {mosaic_config.reflectance_scale:g}")
     print(f"SAR 原始目录: {context.sar_raw_dir}")
     print(f"版本输出目录: {context.output_dir}")
     print(f"月份: {context.months}")
@@ -245,15 +355,31 @@ def run(args: argparse.Namespace) -> int:
     if args.check_only:
         missing_raw = [month for month in context.months if context.raw_signatures.get(str(month)) is None]
         missing_sar = [month for month in context.months if context.sar_signatures.get(str(month)) is None]
-        if missing_raw or missing_sar:
+        check_optical = args.stage in {"all", "optical"}
+        check_sar = args.stage in {"all", "sar"}
+        failed = False
+        if check_optical and missing_raw:
             print(
-                f"[检查未通过] 原始影像目录 {context.raw_dir} 中缺少这些月份的 .dat 文件："
+                f"[检查未通过] 原始影像目录 {context.raw_dir} 中缺少这些月份的 "
+                ".dat/.tif/.tiff 文件："
                 f"{missing_raw}"
             )
+            failed = True
+        if check_sar and missing_sar:
             print(f"[检查未通过] SAR 目录 {context.sar_raw_dir} 缺少月份：{missing_sar}")
+            failed = True
+        if failed:
             print("SHP 校验已经完成；补齐数据后可继续使用该版本名重新检查。")
             return 1
-        print("[检查完成] SHP、光学、SAR、版本名和来源清单均通过校验，未计算特征。")
+        checked = []
+        if check_optical:
+            checked.append("光学")
+        if check_sar:
+            checked.append("SAR")
+        print(
+            f"[检查完成] SHP、{'、'.join(checked) or '版本'}、版本名和来源清单"
+            "均通过校验，未计算特征。"
+        )
         return 0
 
     final_outputs = [
@@ -276,7 +402,7 @@ def run(args: argparse.Namespace) -> int:
 
     try:
         if args.stage in {"all", "optical"}:
-            _run_optical(context, forced_months)
+            _run_optical(context, forced_months, mosaic_config)
         if args.stage in {"all", "texture"}:
             _run_texture(context)
         if args.stage in {"all", "sar"}:

@@ -73,8 +73,9 @@ def derive_relative_wetness(long_df: pd.DataFrame) -> pd.DataFrame:
 def apply_multisource_quality(df: pd.DataFrame) -> pd.DataFrame:
     """记录多源数据完整性；SAR强度质量分不参与业务降权。
 
-    SAR不受云雨遮挡，因此不使用 ``sar_q`` 对业务结果降权。这里只检查对应
-    HH/HH_wet 数值是否实际存在，避免无像元记录被误当作完整数据。
+    SAR不受光学云层遮挡；按当前业务口径，不使用 ``sar_q`` 对结果降权。这里
+    只检查 HH/HH_wet 是否实际存在。回波仍会受湿润地表、植被、粗糙度、成像
+    几何和处理差异影响，因此 ``HH_wet`` 只能解释为季节内相对HH响应。
     """
     out = df.copy()
     for field in [

@@ -8,16 +8,18 @@
 
 本项目使用的 GF-1 影像预处理工作包括：辐射校正、大气校正、正射校正、影像融合、几何或辐射校准，以及影像质量评估。后续代码默认输入已经完成这些预处理步骤的影像或可直接用于指数计算的影像数据。
 
+统一指数入口还允许用 `--raw-dir` 切换到具有蓝、绿、红、近红外四波段的 Planet TIFF。Planet 必须按 `4`—`10` 月份子目录组织，并通过 `--sensor planet` 与 `--band-map auto` 先做头信息检查；元数据无法确认波段顺序时必须停止并要求产品说明，不能按四个波段的位置猜测。确认后才允许显式填写 `blue/green/red/nir` 波段号。传感器名称、波段映射、反射率缩放系数和源文件签名必须写入版本清单；Planet 与 GF-1 不得混入同一个指数版本，也不得未经独立验证直接沿用 GF-1 模型精度结论。
+
 项目应先为每个地块、每个月构建遥感特征。特征重点包括：
 
 - 植被状态：`NDVI`、`EVI`、`GCVI`、`SAVI`
 - 水体状态：`NDWI`
-- 建筑或裸露建设相关状态：`UBI`、`ISI`
-- 土壤和裸地状态：可结合光谱指数、裸地特征和月份变化判断
+- 建筑或裸露建设相关状态：`UBI`、`ISI`；当前 `ISI` 字段为兼容旧表头保留，实际公式是 PISI，文档不得把它误写成其他标准ISI公式
+- 土壤和裸地状态：GF-1当前波段缺少SWIR，不能计算标准BSI；应结合PISI/UBI、植被时序、HH强度与结构判断，SAVI仍属于土壤背景校正的植被指数，不得称为直接土壤指数
 - 纹理状态：`GLCM`、`LBP`
 - HH 雷达结构：`HH_mn`、`HH_md`、`HH_cv`、`HH_95` 和 SAR-GLCM
-- 相对水分：`HH_wet`，使用同一地块全部有效 HH 月份做 P10—P90 归一化；仅作为无物理单位的相对代理，不得写成含水率百分比
-- 时序变化：`delta_NDVI` 等月际变化特征
+- 相对湿润度/相对HH响应：`HH_wet`，使用同一地块全部有效 HH 月份做 P10—P90 归一化；仅作为无物理单位的季节内相对代理，不得写成含水率百分比，也不得用于比较两个不同地块谁的真实含水量更高
+- 时序变化：宽表会生成 `dU*`、`dW*`、`dV*`、`dG*` 及 `mxU95`、`mxW95`、`mnV05`、`mxDglc` 等辅助变化字段；这些字段不属于固定47维张量，也不进入当前逐月随机森林输入
 
 这些特征用于描述同一地块在 4-10 月每个月的植被、水体、建筑、土壤和纹理状态。后续模型应基于这些特征学习“某个地块某个月属于哪种地表覆盖类型”。
 
@@ -25,13 +27,94 @@
 
 ### 影像来源、多源配准与特征质量控制
 
-现阶段使用 GF-1 光学时序和 4—10 月单波段 HH 雷达灰度成果。当前 HH TIFF 为统一灰度映射假设下的 8 位代理产品，不具备 dB、Sigma0 或 Gamma0 物理单位。SAR 重点用于建筑—裸土结构区分；强度和 `HH_wet` 只能解释为相对灰度与相对水分代理，不得当作定量土壤水分。`HH_wet` 不再由光学植被、水体或SAR纹理条件过滤，而是对同一地块全部有效月份的 `HH_md` 做时序归一化。
+现阶段使用 GF-1 光学时序和4—10月单波段HH雷达灰度成果。当前HH TIFF为统一灰度映射假设下的8位代理产品，不具备 dB、Sigma0 或 Gamma0 物理单位。SAR重点用于建筑—裸土结构区分；`HH_mn/HH_md/HH_95` 等只能解释为灰度回波代理，`HH_wet` 只能解释为同一地块季节内相对湿润响应，二者都不得当作定量土壤水分。`HH_wet` 不再由光学植被、水体或SAR纹理条件过滤，而是对同一地块全部有效月份的 `HH_md` 做时序归一化。
 
-在影像配准方面，项目以霍城县底图和矢量地块数据作为空间基准，通过图像校准与空间重采样，将不同时相影像统一到相同的坐标系统、空间分辨率和像元网格下，保证多时相、多源数据在地块尺度上的空间一致性。按照地块级统计和变化检测的精度要求，影像配准误差控制在 1 个像元以内。对于边界破碎、面积较小、影像质量较差的地块，则单独进行质量标记。
+### 当前 HH SAR 特征计算口径（必须遵守）
+
+当前正式口径由 `extract_sar_nonAgri.py`、`sar_fusion.py` 和 `feature_schema.py` 共同定义。现有 `index_v2` 使用 `CALC_VERSION=4.0.0`、`SAR_EXTRACT_VERSION=1.0.1`、`WET_ALGORITHM_VERSION=2.0.0`。任何会改变像元有效性、灰度量化、GLCM参数、统计公式或 `HH_wet` 参考范围的修改，都必须同步提升相应版本号，重建 SAR/assemble 结果，并更新 `feature_manifest.json`、测试和说明文档；不得在旧版本目录内静默改变计算口径。
+
+当前输入与物理解释约束如下：
+
+- 每月只接受一幅单波段 HH TIFF；当前成果是 `uint8`、0—255 灰度代理，现有数据像元大小为3米、坐标系为 EPSG:4536。
+- 当前只是假定4—10月使用完全相同的灰度映射；TIFF元数据没有证明物理单位、辐射定标类型、入射角、轨道方向或实际采集日期。
+- 代码不得把灰度值转换成虚构的 dB、Sigma0、Gamma0 或体积含水率，也不得把 `HH_mn=100` 一类数值解释成固定物理阈值。
+- 固定灰度映射只保证同一个0—255灰度进入相同量化级，不自动证明各月物理后向散射完全可比。如果以后获得真实定标信息，必须建立新处理模式和新版本，不能覆盖当前 `byte_gray_proxy` 结果。
+
+每个地块首先按矢量掩膜提取内部有效像元，地块外像元和无效像元不得参与统计或纹理像元对。8个直接HH特征固定为：
+
+| 字段 | 当前计算 | 主要用途与限制 |
+| --- | --- | --- |
+| `HH_mn` | 地块内有效灰度平均值 | 描述整体回波；容易受少量强亮点影响 |
+| `HH_md` | 地块内有效灰度中位数 | 更稳健的典型回波，也是 `HH_wet` 的唯一直接输入 |
+| `HH_cv` | 总体标准差 / 平均值绝对值 | 描述地块内部相对离散程度；平均值很低时需谨慎解释 |
+| `HH_95` | 地块有效灰度第95百分位数 | 捕捉墙角、屋顶边缘等少量强散射点，通常比均值更适合辅助识别建筑 |
+| `HH_con` | GLCM contrast | 相邻像元灰度差异；建筑混合区通常较高 |
+| `HH_ent` | GLCM entropy，使用 `log2` | 散射组合复杂度；高值不等同于建筑，翻耕和混合覆盖也会升高 |
+| `HH_hom` | GLCM homogeneity | 空间均一程度；连续平整裸土或平静水面可能较高 |
+| `HH_cor` | GLCM correlation | 邻近灰度空间相关性；当任一方向方差近零时代码返回1，不能单独把高值解释为复杂结构 |
+
+SAR-GLCM 参数固定为：
+
+- 先把0—255灰度按 `floor(gray * 32 / 256)` 固定映射到32级；所有月份和地块使用同一映射，禁止按单月或单地块单独拉伸。
+- 距离为1、2像元；对当前3米数据对应约3米和6米。
+- 方向为0°、45°、90°、135°，共8个“距离 × 方向”组合。
+- 共生矩阵采用对称计数，并对有效组合取平均；像元对不得跨越地块边界。
+- SAR-GLCM描述像元尺度的散射空间结构，不等于雷达波长尺度的物理表面粗糙度，也不与NIR光学GLCM冲突；二者物理来源不同，应同时保留。
+
+`HH_wet` 当前公式固定为：
+
+```text
+对每个 parcel_id 单独收集4—10月全部有效 HH_md
+low  = P10(HH_md)
+high = P90(HH_md)
+HH_wet = clip((HH_md - low) / (high - low), 0, 1)
+```
+
+- 至少需要3个有效月份，且 `P90-P10 >= 5`；否则 `HH_wet=NaN`、`wet_valid=0`，不得伪装成真实0。
+- 默认 `wet_direction=high`，即较亮灰度代表较强回波和相对较高的湿润响应；如果以后确认产品灰度方向相反，只能通过显式配置和新版本切换。
+- `HH_wet` 只表示“这个地块本月相对它自己4—10月其他月份处于什么位置”。它不能比较不同地块的绝对水分，也不能代表百分比、质量含水量或体积含水量。
+- 只有7个月时，地块最大月通常会因 P10—P90 裁剪而变成1，最小月通常变成0；这是算法性质，不是自动证明该月极湿或极干。
+- `HH_wet` 会混合土壤水分、植被含水量、地表粗糙度、耕作、收割残茬、建筑结构和观测/处理差异。后续论文和回复应优先称为“相对湿润度代理”或“季节内相对HH响应”，不得简称为真实含水量。
+
+不同地物的解释规则如下，任何单个特征都不能独立定类：
+
+- 平静大水面通常 `HH_mn/HH_md/HH_95` 较低且较均匀；风浪、岸线混合、小水面或周边建筑可使纹理和强度升高。
+- 干燥、平整裸土通常为低至中等回波、较低对比度和较高同质性；湿润裸土或翻耕粗糙地表都可能变亮，单HH不能可靠分离“湿”和“粗糙”。
+- 植被/农田通常为中等且随生长、灌溉、成熟、收割变化；植被结构和植被含水量都可能抬高回波，因此 `HH_wet` 高不能直接判成湿土。
+- 建筑及建筑—道路—空地混合地块通常具有更高 `HH_95`、`HH_cv`、`HH_con`、`HH_ent` 和较低 `HH_hom`；但建筑朝向和雷达阴影也可能产生暗区。
+- 建筑—裸土区分应优先联合 `HH_95 + HH_con + HH_ent + HH_hom` 与 `ISI/UBI、NDVI/SAVI时序`，不能只按 `HH_mn` 或 `HH_wet` 阈值分类。
+
+### 十月 `HH_wet` 偏高的已知结论
+
+当前 `index_v2` 长表中，每月有38,593个地块具有有效直接SAR特征。全域地块中位数如下；这些数值只用于诊断当前数据，不得写成模型固定阈值：
+
+| 月份 | `HH_md` 中位数 | `HH_wet` 中位数 |
+| --- | ---: | ---: |
+| 4 | 53 | 0.155 |
+| 5 | 38 | 0.000 |
+| 6 | 75 | 0.564 |
+| 7 | 80 | 0.561 |
+| 8 | 99 | 0.910 |
+| 9 | 74 | 0.474 |
+| 10 | 74 | 0.526 |
+
+因此十月是中高值月份，但不是生长季整体峰值，八月才是当前数据的最高月。十月约33.86%的地块 `HH_wet>=0.8`、21.29%的地块 `HH_wet=1`，主要因为约20.71%的地块把十月作为自身季节最大HH月份；八月相应比例更高。十月直接 `HH_md` 与九月基本相同且明显低于八月，所以“十月相对湿润度普遍较高”不能直接解释成“十月真实土壤含水量普遍最高”。
+
+后续发现某月 `HH_wet` 异常时，必须按以下顺序排查：
+
+1. 先比较该月原始 `HH_md`、`HH_95` 和全域分布，区分直接回波升高还是 P10—P90 相对排名造成。
+2. 再检查 `HH_con/HH_ent/HH_hom`，判断是否伴随明显结构变化；注意GLCM纹理不能完全代表雷达尺度粗糙度。
+3. 对稳定建筑、稳定水面和稳定农田等参考地块比较月际偏移，判断是否存在场景级灰度/观测差异。
+4. 联合 NDVI、SAVI、NDWI、ISI、UBI 和地表标签解释收割、翻耕、植被或水体影响。
+5. 没有物理定标、实际采集日期、入射角和地面水分时，只能报告可能原因，不得断言为降雨、灌溉或真实水分变化。
+
+不得为了让十月“看起来正常”而手工压低、删除或按月份重新拉伸 `HH_wet`。如果需要月际辐射协调，应使用稳定参考目标、保留原始特征、建立新字段/新算法版本，并通过“完整9个HH特征、去掉 `HH_wet`、光学38维基线”消融实验验证收益。
+
+在影像配准方面，项目以霍城县底图和矢量地块数据作为空间基准，输入影像应在进入特征提取前完成必要的几何校正。当前SAR脚本只把地块矢量转换到SAR坐标系、按外接范围无重采样裁剪，并在原始SAR像元网格上做地块统计；它不会自动把SAR重采样到GF-1网格，也不会自动修复源影像错位。按照地块级统计和变化检测要求，应在工作站另行确认多源配准误差控制在1个目标像元以内。边界破碎、面积很小或无有效像元的地块保留缺失值和技术诊断字段。
 
 在特征筛选方面，重点围绕异常值、缺失值、极端值和时序突变值开展质量控制。针对已构建的光学指数特征、纹理特征和月际变化特征，综合考虑指数合理取值范围、影像质量、同月份统计分布、前后月份变化趋势以及地块边界完整性等因素，对异常特征进行识别、剔除或标记。
 
-同月多景影像重叠时，必须按地块自动选择主景：先保证地块基本完整覆盖，再依次比较有效率、重叠区辐射一致性、清晰度和距影像边缘距离。主景无有效像元的位置才允许由其他高质量影像补齐。不同地块可以选择不同影像，同一地块也可以因覆盖缺口使用多景，但同一个像元的 NDVI、EVI、GCVI、SAVI、PISI、UBI、NDWI 和 NIR 必须整组来自同一景。不得使用最大 NDVI、最大 UBI 或逐波段最大值选景，以免制造不存在的光谱组合或系统性偏向某类地物。指数阶段采用全自动规则，不要求人工选景；质量较差时保留质量字段供后续 SAR 融合和模型降权。
+同月多景GF-1影像重叠时，必须按地块自动选择主景：先保证地块基本完整覆盖，再依次比较有效率、重叠区辐射一致性、清晰度和距影像边缘距离。主景无有效像元的位置才允许由其他高质量影像补齐。不同地块可以选择不同影像，同一地块也可以因覆盖缺口使用多景，但同一个像元的 NDVI、EVI、GCVI、SAVI、PISI、UBI、NDWI 和 NIR 必须整组来自同一景。不得使用最大 NDVI、最大 UBI 或逐波段最大值选景，以免制造不存在的光谱组合或系统性偏向某类地物。指数阶段采用全自动规则，不要求人工选景；质量字段用于数据完整性记录、排错和人工核查，不计入固定47维业务特征，当前随机森林也不使用 `q_score` 或 `sar_q` 作为样本权重。
 
 ## 月度标签定义
 
@@ -132,7 +215,9 @@ smooth_seq = 0002222
 
 SAR业务字段统一使用 `HH` 前缀：`HH_mn`、`HH_md`、`HH_cv`、`HH_95`、`HH_con`、`HH_ent`、`HH_hom`、`HH_cor`、`HH_wet`。宽表必须通过集中映射去掉必要的下划线，例如 `HH_con` 在10月写为 `HHcon_M10`，不能直接生成超过10字符的 `HH_con_M10`。所有CSV在写出前必须检查字段长度和重名；禁止依赖GIS自动截断。
 
-修正版多源流程还会输出下列质量元数据，它们用于降权和人工核查，不计入47维业务特征：
+`step3-长表转宽表.py` 还必须使用集中映射压缩自训练元数据，例如 `row_fill -> rowFil_M10`、`src_valid -> srcVld_M10`、`pred_lbl -> prdLbl_M10`、`mdl_conf -> mdlCnf_M10`、`p_margin -> pMarg_M10`、`need_chk -> needCk_M10`、`chk_rsn -> chkRsn_M10`。新增模型字段时要在转换开始前一次检查所有月份字段的长度和不区分大小写的重名，不能等GIS自动截断。
+
+修正版多源流程还会输出下列质量元数据。它们用于数据完整性记录、技术排错和人工核查，不计入47维业务特征，也不进入当前随机森林输入；除非以后明确设计、验证并记录新的加权策略，不得把这些字段描述成当前模型已经使用的降权特征：
 
 - `px_total`：完整地块估算像元数。
 - `px_cover`：当月实际覆盖的有效像元数。
@@ -147,7 +232,7 @@ SAR业务字段统一使用 `HH` 前缀：`HH_mn`、`HH_md`、`HH_cv`、`HH_95`�
 - `sar_n`、`sar_cov`、`sar_valid`：SAR有效像元数、覆盖率和特征有效率。
 - `sar_sat`、`sar_zero`：255饱和比例和0值比例。
 - `sar_flag`：SAR质量位标记；`1`低覆盖、`2`像元过少、`4`饱和严重、`8`处理异常、`16`缺月、`32`零值异常。
-- `sar_q`：SAR技术诊断分，仅供排查，不作为业务降权依据；`wet_valid`：`HH_wet`是否能完成时序归一化。
+- `sar_q`：SAR技术诊断分，仅供排查，不作为业务降权依据；`wet_valid`：`HH_wet`是否能完成时序归一化。SAR不受光学云层遮挡，但这不代表回波不受湿润地表、湿植被、风浪、粗糙度、成像几何或处理差异影响。
 - `q_score`：多源数据完整性分，范围 0-1；SAR部分只判断HH值是否实际存在，不按 `sar_q` 降权。
 - `qa_flag`：质量位标记；`1` 为低覆盖、`2` 为低指数有效率、`4` 为像元过少、`8` 为处理异常、`16` 为整月或整行缺失、`32` 为辐射质量低、`64` 为多景混合比例高、`128` 为残留明显云比例高。多个问题同时存在时数值相加。
 
@@ -171,7 +256,7 @@ CSV 应保留缺失特征为 NaN。只有构建不能包含 NaN 的 NPY 张量�
 
 当前四分类样本存在明显类别不均衡，尤其建筑 `1`、水体 `2` 样本较少。现阶段主流程使用 `03_iter_self_training.py` 进行“阈值分割结果 + 伪标签迭代 + 黄金样本库”的受控自训练，`02_train_rf.py` 保留为旧版单次训练或对照实验脚本，默认不作为主流程。
 
-黄金样本库固定为 `data\sample\Gold_Samples.csv`，用于存放人工核查确认的真实样本。表头必须保持简单，人工只需要填写：
+黄金样本库默认为 `data\sample\Gold_Samples.csv`，也可通过 `--gold-csv` 或 `NONAGRI_GOLD_SAMPLE_CSV` 临时指定，用于存放人工核查确认的真实样本。表头必须保持简单，人工只需要填写：
 
 ```csv
 parcel_id,month,label
@@ -183,16 +268,22 @@ parcel_id,month,label
 12345,7,1
 ```
 
-表示地块 `12345` 在 7 月人工确认属于建筑。黄金样本不受阈值分割 `conf`、模型预测概率或伪标签接收阈值限制。脚本会自动按 `parcel_id + month` 从 `data\raw\阈值分割结果.csv` 补齐遥感特征，并赋予高权重。后续如果人工表中已经带有特征列，也应优先保留人工表中的特征值，缺失部分再从阈值分割结果中补齐。
+表示地块 `12345` 在7月人工确认属于建筑。黄金样本不受阈值分割 `conf`、模型预测概率或伪标签接收阈值限制。脚本会按 `parcel_id + month` 从“当前训练源表”补齐遥感特征并赋予高权重：光学模式使用清洗后的阈值结果特征，融合模式则先用所选版本47维长表整体覆盖特征，再给黄金样本补值。因此黄金样本标签来自人工，特征必须跟随本次训练版本；不得在融合训练中从旧阈值表补回一套旧光学特征。后续如果人工表已经带有特征列，应优先保留人工表非空值，缺失部分再从当前训练源表补齐。
 
 迭代自训练的默认流程为：
 
 1. 从 `conf >= 0.95` 的阈值分割结果启动初始训练集。
 2. 依次处理 `0.90 <= conf < 0.95`、`0.85 <= conf < 0.90`、`0.80 <= conf < 0.85` 的候选样本。
 3. 只有当 `src_lbl == pred_lbl`、`mdl_conf` 达到模型置信度阈值、`p_margin` 达到第一第二类别概率差阈值时，候选样本才能作为伪标签加入训练池。
-4. 每轮训练前必须按 `month + label` 做均衡采样，多数类 `0/3` 下采样，少数类 `1/2` 可重复采样；黄金样本应始终保留。
+4. 每轮训练前必须按 `month + label` 做均衡采样，多数类 `0/3` 下采样，少数类 `1/2` 只能有限重复；当前普通样本默认最多出现5次，黄金样本保留但不得靠复制放大，RF继续使用 `class_weight=balanced_subsample`。
 5. 每轮输出的 `iter*_accepted.csv` 是该轮自动接收的伪标签样本，`iter*_review.csv` 是该轮未接收、可供观察或核查的样本。
 6. 最终优先查看 `iter_need_check.csv`，人工核查后把确认结果追加到 `Gold_Samples.csv`，再重新运行 `03_iter_self_training.py`，形成“自动迭代 -> 人工补黄金样本 -> 再迭代”的循环。
+
+训练协议2.0必须从全部规则源地块中按 `parcel_id` 稳定哈希永久预留验证组，默认比例20%。验证地块的4-10月全部禁止进入规则训练池和伪标签候选池，不能只排除已人工标注的单个月份。黄金验证集未达到默认80条、每类10条且每类10个不同地块前，候选只能标记为未验证，不得自动建立正式冠军。旧协议模型因为看过新验证地块，不能继续作为公平冠军基线。
+
+缺失模型特征必须按训练集“同月份、同特征中位数”补值；只有某月该特征全部缺失时才能回退到训练集全局中位数，整个训练集全空时应报错。RF原始概率在独立黄金验证和概率校准完成前只用于排序和内部筛选，不得宣称为已校准真实概率。
+
+当前不默认使用SMOTE：当某些月份建筑/水体只有少量独立样本时，在47维多源空间插值可能制造不存在的光谱-SAR组合。也不得仅因类别不平衡就直接宣称XGBoost/LightGBM更优；应在同一永久验证地块上与RF做对照，并同时比较建筑/水体精确率、召回率、宏F1和概率损失后再决定。
 
 关键字段含义：
 
@@ -208,7 +299,7 @@ parcel_id,month,label
 - `smp_wgt`：训练权重，黄金样本应高于规则样本和伪标签样本。
 - `pse_iter`：样本加入训练池的轮次，`0` 为初始规则样本，`1/2/3` 为迭代轮次，`-1` 为黄金样本。
 - `need_chk`：是否建议人工核查。
-- `chk_rsn`：核查原因，`srcmiss` 表示该月缺少有效规则置信度，`conflict` 表示阈值标签和模型预测冲突，`lowmdl` 表示模型不够确定，`unused` 表示未进入训练池，`ok` 表示暂不优先核查。
+- `chk_rsn`：核查原因，`srcmiss` 表示该月缺少有效规则置信度，`conflict` 表示阈值标签和模型预测冲突，`lowmdl` 表示模型不够确定，`valset` 表示永久验证地块，`unused` 表示其他未进入训练池记录，`ok` 表示暂不优先核查。
 
 所有自训练阈值和权重必须集中从 `project_config.py` 读取，并允许通过环境变量临时调整。常用配置包括：
 
@@ -218,6 +309,8 @@ $env:NONAGRI_ST_ITER_CONFS="0.90,0.85,0.80"
 $env:NONAGRI_ST_MODEL_CONF="0.75"
 $env:NONAGRI_ST_MODEL_MARGIN="0.20"
 $env:NONAGRI_ST_GOLD_WEIGHT="3.0"
+$env:NONAGRI_ST_BAL_MAX_REPEAT="5"
+$env:NONAGRI_ST_OUTPUT_LEVEL="standard"
 ```
 
 ## 项目文件与运行命令
@@ -226,7 +319,7 @@ $env:NONAGRI_ST_GOLD_WEIGHT="3.0"
 
 常见流程脚本包括：
 
-1. `index_calcu_nonAgri\fenqutongji_nonAgri.py`：读取 GF-1 原始影像，调用质量镶嵌，为每个地块自动选择主景、补齐缺口并提取光学统计。
+1. `index_calcu_nonAgri\fenqutongji_nonAgri.py`：读取 GF-1 DAT 或 Planet TIFF 四波段光学影像，调用质量镶嵌，为每个地块自动选择主景、补齐缺口并提取光学统计。
 2. `index_calcu_nonAgri\quality_mosaic.py`：比较同月影像覆盖、有效率、明显云、相对偏暗和清晰度，直接生成 10 波段版本质量镶嵌，不生成单景指数 TIFF。
 3. `index_calcu_nonAgri\extract_texture_nonAgri.py`：提取NIR纹理相关指标。
 4. `index_calcu_nonAgri\extract_sar_nonAgri.py`：裁剪月度SAR并提取8个直接HH灰度、结构和纹理特征。
@@ -235,12 +328,27 @@ $env:NONAGRI_ST_GOLD_WEIGHT="3.0"
 7. `index_calcu_nonAgri\run_index_pipeline.py`：统一入口，顺序运行 optical、texture、sar、assemble。
 8. `03_iter_self_training.py`：主线训练脚本；融合模式读取47维版本长表，光学模式保留38维基线。
 9. `02_train_rf.py`：旧版单次随机森林训练脚本，主要用于对照实验或兼容旧流程。
+10. `step3-长表转宽表.py`：把自训练逐月长表展开为宽表；所有月份字段必须通过集中缩写映射并保持不超过10字符。
 
 当前推荐的模型迭代流程：
 
 ```powershell
+python 03_iter_self_training.py --check-only
+python 03_iter_self_training.py --feature-run index_v2 --version rf_index_v2_g001
+```
+
+自训练入口应像指数入口一样允许灵活配置：`--threshold-csv` 指定规则表、`--gold-csv` 指定黄金样本、`--feature-run/--feature-dir/--feature-long-csv` 三选一指定融合特征、`--output-dir` 指定输出根目录、`--version` 指定不可覆盖的版本名、`--output-level standard/full` 控制中间大表。命令行参数优先于环境变量和 `project_config.py` 默认值；相对路径按项目根目录解析，不能写死盘符。
+
+融合模式下，训练脚本会自动从 `out_nonAgri\index_runs` 中选择最近更新且满足以下条件的版本：`run_manifest.status=complete`、月份为4—10月、SHP与当前 `parcel_shp` 一致、`feature_manifest` 为47维且包含9个HH字段、长表非空。启动日志必须打印实际选择的 `feature_run_id` 和 `feature_long_csv`，`iter_metrics.json` 也必须保存这两个字段。
+
+当存在多套完整版本并需要固定其中一套时，使用：
+
+```powershell
+$env:NONAGRI_FEATURE_RUN="index_v2"
 python 03_iter_self_training.py
 ```
+
+`NONAGRI_FEATURE_LONG_CSV` 或 `NONAGRI_FEATURE_DIR` 属于显式路径，优先级高于自动选择；如果显式路径错误，程序必须报错，不得悄悄切换到其他版本。阈值分割结果默认从 `data\raw\阈值分割结果.csv` 提供 `label/conf`，也可用 `--threshold-csv` 显式切换；融合模式的47维特征必须整体覆盖为同一版本长表数据，禁止混用旧阈值表里的光学特征。
 
 运行后结果会自动写入版本目录，目录从 `run_001` 开始递增，例如：
 
@@ -250,7 +358,9 @@ data\out\iter_selftrain\run_002
 data\out\iter_selftrain\run_003
 ```
 
-每次新增黄金样本后重新运行 `03_iter_self_training.py`，应保留旧版本目录，用于对比人工样本回流前后的模型变化。`data\out\iter_selftrain\latest_run.txt` 会记录最近一次运行的版本目录名。
+每次新增黄金样本后重新运行 `03_iter_self_training.py`，应保留旧版本目录，用于对比人工样本回流前后的模型变化。融合主线的兼容指针 `data\out\iter_selftrain\latest_run.txt` 记录最近一次融合候选；光学消融不会覆盖它。
+
+融合主线使用 `latest_fusion.txt/champion_fusion.txt`，并同步兼容旧的 `latest_run.txt/champion_run.txt`；光学消融使用独立的 `latest_optical.txt/champion_optical.txt`，不得覆盖融合指针。冠军指针可能为空，表示尚无独立验证合格模型。默认 `standard` 输出不保存 `iterN_pred.csv`、`iterN_train.csv` 和 `iter_al_pool.csv` 等重复大表；`full` 才保存这些调试文件，但两种模式都必须保留最终预测、核查表、最终训练池、最终均衡表、每轮接收/拒绝表、轮次对比和指标。
 
 运行后重点查看当前版本目录中的文件：
 
@@ -270,6 +380,12 @@ python project_config.py
 python index_calcu_nonAgri\run_index_pipeline.py --shp shp\index\dk.shp --version index_dk_v1
 ```
 
+Planet 工作站数据先检查、后运行；以下 `auto` 只用于从元数据确认顺序，识别失败时不得猜测：
+
+```powershell
+python index_calcu_nonAgri\run_index_pipeline.py --shp shp\index\dk.shp --raw-dir "E:\planet_25_4_10" --sensor planet --band-map auto --stage optical --version planet_2025_probe --check-only
+```
+
 统一入口会为每套 shp 在独立版本目录中生成质量镶嵌、光学特征、NIR纹理、HH特征、47维长表/宽表/张量和质量矩阵。旧分步脚本继续保留用于兼容和排错；新任务默认使用 `run_index_pipeline.py`。详细操作见根目录 `指数序列模块使用指南.md`。
 
 如果需要临时指定地块矢量文件，可以在 PowerShell 中设置环境变量：
@@ -287,7 +403,7 @@ $env:NONAGRI_PARCEL_SHP="shp\index\dk.shp"
 - 默认输出根目录：`<项目根目录>\out_nonAgri`
 - SHP 版本结果目录：`<项目根目录>\out_nonAgri\index_runs\<版本名>`。不同 shp 或边界版本不得共用版本名。
 - 版本质量镶嵌目录：`<项目根目录>\out_nonAgri\index_runs\<版本名>\mosaics`。主景选择依赖当前 shp，不得跨版本复用；这里只保留最终 10 波段月度 TIFF 和小型来源清单，不生成单景指数 TIFF。
-- GF-1 原始影像默认从项目当前盘符下的 `<当前盘符>:\test\date\raw` 读取，不会复制到本项目目录。例如项目当前在 `F:\nonAgri_calcu_Index`，就读取 `F:\test\date\raw`；换电脑后如果项目变成 `E:\nonAgri_calcu_Index`，就自动读取 `E:\test\date\raw`。
+- 光学原始影像默认从项目当前盘符下的 `<当前盘符>:\test\date\raw` 读取，不会复制到本项目目录。例如项目当前在 `F:\nonAgri_calcu_Index`，就读取 `F:\test\date\raw`；换电脑后如果项目变成 `E:\nonAgri_calcu_Index`，就自动读取 `E:\test\date\raw`。统一入口可用 `--raw-dir` 指向工作站其他目录；月份子目录内接受 `.dat/.tif/.tiff`。
 - SAR 原始影像默认位于 `<项目根目录>\data\raw\sar\月份\*.tif`；可用 `NONAGRI_SAR_DIR` 临时覆盖。版本内裁剪缓存写入 `out_nonAgri\index_runs\<版本名>\sar_cache`，不修改原始SAR。
 - 地块 shp 默认使用项目内的 `<项目根目录>\shp\index\dk.shp`。所有地块矢量及 `.dbf/.shx/.prj` 等同名配套文件都必须保存在项目 `shp` 目录内；命令行使用 `--shp shp\子目录\文件.shp` 切换。
 - 每个版本的质量镶嵌、宽表、长表、张量、质量矩阵、`feature_manifest.json` 和 `run_manifest.json` 都写入对应的 `out_nonAgri\index_runs\<版本名>`。
@@ -295,6 +411,8 @@ $env:NONAGRI_PARCEL_SHP="shp\index\dk.shp"
 输入数据、输出目录、矢量文件位置等应通过 `project_config.py`、统一入口参数或环境变量控制。除非用户明确要求，不要把本机临时路径直接写死到多个脚本中。若某台电脑的原始影像没有放在同盘符的 `test` 目录下，应优先临时设置 `NONAGRI_TEST_ROOT` 或 `NONAGRI_RAW_DIR`。地块 shp 应先复制到项目本地 `shp` 目录，再通过 `--shp` 选择。
 
 `build_csv.py` 和 `build_long_csv.py` 优先使用 `feature_wide_csv`、`feature_long_csv`、`feature_tensor_npy`、`feature_quality_npy` 等集中配置。可用 `NONAGRI_FEATURE_DIR` 临时指定修正版特征目录。实际部署时应同步最新版 `project_config.py`，避免不同脚本读到不一致的路径配置。
+
+融合训练默认不再把历史兼容目录 `out_nonAgri\v2_corrected` 当作唯一来源；`project_config.py` 在没有显式特征路径时会选择与当前SHP兼容的最新完整 `index_runs` 版本。运行 `python project_config.py` 时应检查 `feature_run_id` 和 `feature_long_csv` 是否指向预期版本。
 
 ## 代码修改原则
 
@@ -343,8 +461,9 @@ Remove-Item "C:\path\to\file.txt"
 可使用的基础检查命令：
 
 ```powershell
-python -m py_compile project_config.py 03_iter_self_training.py 02_train_rf.py index_calcu_nonAgri\feature_schema.py index_calcu_nonAgri\index_run_context.py index_calcu_nonAgri\run_index_pipeline.py index_calcu_nonAgri\fenqutongji_nonAgri.py index_calcu_nonAgri\extract_texture_nonAgri.py index_calcu_nonAgri\build_csv.py
+python -m py_compile project_config.py 03_iter_self_training.py 02_train_rf.py "step3-长表转宽表.py" index_calcu_nonAgri\feature_schema.py index_calcu_nonAgri\index_run_context.py index_calcu_nonAgri\run_index_pipeline.py index_calcu_nonAgri\fenqutongji_nonAgri.py index_calcu_nonAgri\extract_texture_nonAgri.py index_calcu_nonAgri\extract_sar_nonAgri.py index_calcu_nonAgri\sar_fusion.py index_calcu_nonAgri\build_csv.py
 python -m py_compile index_calcu_nonAgri\build_long_csv.py
+python tests\test_self_training.py
 ```
 
 如果刚修改过路径配置，建议先运行：

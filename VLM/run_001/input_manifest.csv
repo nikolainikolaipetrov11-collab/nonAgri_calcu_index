@@ -1,0 +1,3 @@
+﻿parcel_id,month,rgb_seq,fcc_seq,hh_seq,opt_ok,sar_ok,inp_ok,feat_run,img_ver,err_msg
+24046,9,inputs/24046_f755ddf8/T9/rgb_seq.png,inputs/24046_f755ddf8/T9/fcc_seq.png,inputs/24046_f755ddf8/T9/hh_seq.png,1,1,1,index_v2,1.0.0,
+24173,10,inputs/24173_122003c2/T10/rgb_seq.png,inputs/24173_122003c2/T10/fcc_seq.png,inputs/24173_122003c2/T10/hh_seq.png,1,1,1,index_v2,1.0.0,

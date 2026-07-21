@@ -1,0 +1,32 @@
+{
+  "image_version": "1.0.0",
+  "feature_run": "index_v2",
+  "candidate_csv": "E:\\nonAgri_calcu_Index\\data\\out\\iter_selftrain\\run_001\\iter_al_query.csv",
+  "shp_path": "E:\\nonAgri_calcu_Index\\shp\\index\\dk.shp",
+  "raw_root": "E:\\test\\date\\raw",
+  "sar_root": "E:\\nonAgri_calcu_Index\\data\\raw\\sar",
+  "months": [
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10
+  ],
+  "rows": 2,
+  "input_valid": 2,
+  "sar_complete": 2,
+  "month_errors": {},
+  "display": {
+    "vis_low": 0.02,
+    "vis_high": 0.4,
+    "nir_low": 0.02,
+    "nir_high": 0.6,
+    "outside_dim": 0.65,
+    "context_ratio": 0.25,
+    "min_crop_pixels": 32,
+    "image_size": 448,
+    "hh_mapping": "original_byte_gray_0_255_no_month_stretch"
+  }
+}

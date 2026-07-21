@@ -42,6 +42,13 @@ outputs/
 result/
 results/
 
+# VLM大模型权重、像素面板和运行结果体积大且依赖当前电脑，不提交Git。
+VLM/models/
+VLM/runs/
+VLM/offline_wheels/
+# EarthDial官方源码单独下载到本地，避免把嵌套Git仓库误提交到主项目。
+VLM/vendor/EarthDial/
+
 # 遥感/GIS 常见大体量文件和计算产物，通常不适合放进 Git。
 *.tif
 *.tiff

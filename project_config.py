@@ -103,7 +103,8 @@ class ProjectConfig:
     def __init__(self) -> None:
         self.project_root = Path(__file__).resolve().parent
         self.project_drive = self.project_root.drive
-        # 除 GF-1 原始影像外，地块矢量统一放在项目内，方便移动硬盘整体迁移。
+        # 光学原始影像可放在项目外的工作站数据盘；地块矢量统一放在项目内，
+        # 方便移动硬盘整体迁移。
         self.shp_root = (self.project_root / "shp").resolve()
 
         default_test_root = _same_drive_path(self.project_root, "test")
@@ -169,6 +170,11 @@ class ProjectConfig:
             "NONAGRI_ITER_SELFTRAIN_DIR",
             self.prediction_out_dir / "iter_selftrain",
         )
+        # 视觉语言模型保持为独立辅助模块。运行产物和大模型权重都放在 VLM
+        # 目录下，不进入47维特征版本，也不会覆盖现有随机森林结果。
+        self.vlm_root = (self.project_root / "VLM").resolve()
+        self.vlm_runs_dir = _env_path("NONAGRI_VLM_RUNS_DIR", self.vlm_root / "runs")
+        self.vlm_model_dir = _env_path("NONAGRI_VLM_MODEL_DIR", self.vlm_root / "models")
 
         self.feature_long_csv = _env_path(
             "NONAGRI_FEATURE_LONG_CSV",
@@ -213,7 +219,16 @@ class ProjectConfig:
                 "full_months": [4, 5, 6, 7, 8, 9, 10],
             },
             "indices": {
-                # GF-1 预处理成果通常把表面反射率放大 10000 倍；运行时仍会做范围校验。
+                # 光学数据源名称只用于日志和来源追溯，不会据此猜测波段顺序。
+                # 切换到 Planet 等数据时，仍应通过命令行 --band-map 或以下环境变量
+                # 明确 B/G/R/NIR 的实际波段号。
+                "sensor_name": os.environ.get("NONAGRI_OPTICAL_SENSOR", "gf1").strip() or "gf1",
+                "blue_band": _env_int("NONAGRI_BLUE_BAND", 1),
+                "green_band": _env_int("NONAGRI_GREEN_BAND", 2),
+                "red_band": _env_int("NONAGRI_RED_BAND", 3),
+                "nir_band": _env_int("NONAGRI_NIR_BAND", 4),
+                # GF-1 和常见 Planet 表面反射率产品通常把反射率放大 10000 倍；
+                # 不同产品仍可能不同，因此运行时必须做抽样范围校验。
                 "reflectance_scale": _env_float("NONAGRI_REFLECTANCE_SCALE", 10000.0),
                 # 数据集未写入 nodata 元数据时，用 0 识别四波段同时为零的背景像元。
                 "input_nodata": _env_optional_float("NONAGRI_INPUT_NODATA", 0.0),
@@ -300,6 +315,15 @@ class ProjectConfig:
                 "balance_min_per_class": _env_int("NONAGRI_ST_BAL_MIN_PER_CLASS", 300),
                 "balance_majority_ratio": _env_int("NONAGRI_ST_BAL_MAJORITY_RATIO", 8),
                 "balance_max_per_group": _env_int("NONAGRI_ST_BAL_MAX_PER_GROUP", 3000),
+                # 少数类样本只能有限重复。旧流程会把5条记录直接复制到300条，
+                # 容易让随机森林记住个别地块并产生虚高置信度。
+                "balance_max_repeat": _env_int("NONAGRI_ST_BAL_MAX_REPEAT", 5),
+                "balance_warn_min_unique": _env_int("NONAGRI_ST_BAL_WARN_UNIQUE", 20),
+                # standard 保留最终结果、训练池、均衡表、核查表和每轮接收/拒绝表；
+                # full 额外保存每轮全量预测、每轮完整训练池和主动学习全量评分池。
+                "output_level": _env_choice(
+                    "NONAGRI_ST_OUTPUT_LEVEL", "standard", {"standard", "full"}
+                ),
             },
             "active_learning": {
                 # 每次主动推送给人工核查的样本数；也可用命令行 --query-size 临时覆盖。
@@ -311,6 +335,8 @@ class ProjectConfig:
                 "conflict_weight": _env_float("NONAGRI_AL_CONFLICT_W", 0.20),
                 "rarity_weight": _env_float("NONAGRI_AL_RARITY_W", 0.15),
                 "quality_weight": _env_float("NONAGRI_AL_QUALITY_W", 0.10),
+                # 给永久验证地块适度加分，逐步积累从未进入训练的独立真值。
+                "validation_weight": _env_float("NONAGRI_AL_VALIDATION_W", 0.15),
                 # 有上一冠军模型时，用新旧模型分歧发现预测不稳定、值得核查的样本。
                 "drift_weight": _env_float("NONAGRI_AL_DRIFT_W", 0.15),
                 # 先从高价值样本中扩大候选范围，再做特征去相似和月-类别覆盖。
@@ -325,13 +351,31 @@ class ProjectConfig:
             "champion": {
                 # 黄金样本按 parcel_id 稳定划分，避免同一地块跨月份泄漏到训练和验证两侧。
                 "validation_ratio": _env_float("NONAGRI_CHAMP_VAL_RATIO", 0.20),
-                "min_validation_rows": _env_int("NONAGRI_CHAMP_MIN_VAL", 40),
-                "min_validation_per_class": _env_int("NONAGRI_CHAMP_MIN_CLASS", 3),
+                "min_validation_rows": _env_int("NONAGRI_CHAMP_MIN_VAL", 80),
+                "min_validation_per_class": _env_int("NONAGRI_CHAMP_MIN_CLASS", 10),
+                "min_validation_parcels_per_class": _env_int(
+                    "NONAGRI_CHAMP_MIN_PARCELS", 10
+                ),
                 "min_macro_f1_gain": _env_float("NONAGRI_CHAMP_MACRO_GAIN", 0.005),
                 "min_minority_recall_gain": _env_float("NONAGRI_CHAMP_MINORITY_GAIN", 0.01),
                 "max_macro_f1_drop": _env_float("NONAGRI_CHAMP_MAX_MACRO_DROP", 0.002),
                 "max_minority_recall_drop": _env_float("NONAGRI_CHAMP_MAX_RECALL_DROP", 0.02),
                 "max_log_loss_rise": _env_float("NONAGRI_CHAMP_MAX_LOSS_RISE", 0.01),
+            },
+            "vlm": {
+                # EarthDial 使用448像素视觉输入；三种模态各做成4-10月双列切片，
+                # 既保留时序上下文，也避免把21幅影像一次性塞给模型。
+                "image_size": _env_int("NONAGRI_VLM_IMAGE_SIZE", 448),
+                "context_ratio": _env_float("NONAGRI_VLM_CONTEXT_RATIO", 0.25),
+                "min_crop_pixels": _env_int("NONAGRI_VLM_MIN_CROP_PIXELS", 32),
+                # 光学显示使用固定反射率范围，禁止按月或按地块各自拉伸，
+                # 否则会把显示差异误当成真实月际变化。
+                "vis_low": _env_float("NONAGRI_VLM_VIS_LOW", 0.02),
+                "vis_high": _env_float("NONAGRI_VLM_VIS_HIGH", 0.40),
+                "nir_low": _env_float("NONAGRI_VLM_NIR_LOW", 0.02),
+                "nir_high": _env_float("NONAGRI_VLM_NIR_HIGH", 0.60),
+                "outside_dim": _env_float("NONAGRI_VLM_OUTSIDE_DIM", 0.65),
+                "max_input_tiles": _env_int("NONAGRI_VLM_MAX_TILES", 6),
             },
         }
 
@@ -374,6 +418,8 @@ class ProjectConfig:
         self.sample_dir.mkdir(parents=True, exist_ok=True)
         self.prediction_out_dir.mkdir(parents=True, exist_ok=True)
         self.iter_selftrain_dir.mkdir(parents=True, exist_ok=True)
+        self.vlm_runs_dir.mkdir(parents=True, exist_ok=True)
+        self.vlm_model_dir.mkdir(parents=True, exist_ok=True)
         self.feature_long_csv.parent.mkdir(parents=True, exist_ok=True)
         self.feature_wide_csv.parent.mkdir(parents=True, exist_ok=True)
         self.feature_tensor_npy.parent.mkdir(parents=True, exist_ok=True)
@@ -385,7 +431,7 @@ class ProjectConfig:
         if self.date_raw_dir.exists():
             month_dirs = [p for p in self.date_raw_dir.iterdir() if p.is_dir()]
             if not month_dirs:
-                errors.append(f"GF-1 原始影像目录没有月份子目录：{self.date_raw_dir}")
+                errors.append(f"光学原始影像目录没有月份子目录：{self.date_raw_dir}")
         return errors
 
     def validate_for_texture(self) -> list[str]:
@@ -533,7 +579,7 @@ class ProjectConfig:
     def _validate_common_inputs(self) -> list[str]:
         errors: list[str] = []
         if not self.date_raw_dir.exists():
-            errors.append(f"GF-1 原始影像目录不存在：{self.date_raw_dir}")
+            errors.append(f"光学原始影像目录不存在：{self.date_raw_dir}")
         if not self.parcel_shp.exists():
             errors.append(
                 "地块矢量 shp 不存在："
@@ -599,8 +645,17 @@ class ProjectConfig:
             f"feature_manifest_json = {self.feature_manifest_json}",
             f"feature_run_id = {self.feature_run_id or '(未自动选择)'}",
             f"model_feature_set = {self.get('model', 'feature_set')}",
+            f"selftrain_output_level = {self.get('self_training', 'output_level')}",
+            f"selftrain_max_repeat = {self.get('self_training', 'balance_max_repeat')}",
+            f"champion_validation_ratio = {self.get('champion', 'validation_ratio')}",
             f"parcel_shp = {self.parcel_shp}",
             f"max_workers = {self.get('processing', 'max_workers')}",
+            f"optical_sensor = {self.get('indices', 'sensor_name')}",
+            "optical_band_map = "
+            f"blue={self.get('indices', 'blue_band')},"
+            f"green={self.get('indices', 'green_band')},"
+            f"red={self.get('indices', 'red_band')},"
+            f"nir={self.get('indices', 'nir_band')}",
             f"reflectance_scale = {self.get('indices', 'reflectance_scale')}",
         ]
 
