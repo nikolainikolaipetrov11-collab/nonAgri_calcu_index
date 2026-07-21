@@ -42,6 +42,9 @@ outputs/
 result/
 results/
 
+# 自训练宽表是可重新生成的本地中间结果，体积可能超过 GitHub 的 100 MiB 限制。
+temp/*_WideFormat.csv
+
 # VLM大模型权重、像素面板和运行结果体积大且依赖当前电脑，不提交Git。
 VLM/models/
 VLM/runs/
